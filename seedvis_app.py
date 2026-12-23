@@ -1620,9 +1620,12 @@ class SeedvisApp(ctk.CTk):
             self.after(0, lambda: self._seed_video_done_lbl.configure(text=""))
             self._seed_completion_times = collections.deque()
             self._seed_run_started_at = time.time()
-        # Xoa trang file log.txt khi khoi dong
-        with open("log.txt", "w", encoding="utf-8") as f:
-            f.write(f"--- PHIEN LAM VIEC MOI SEEDVIS ({time.strftime('%Y-%m-%d %H:%M:%S')}) ---\n")
+            # Xoa trang file log.txt khi khoi dong
+            try:
+                with open("log.txt", "w", encoding="utf-8") as f:
+                    f.write(f"--- PHIEN LAM VIEC MOI SEEDVIS ({time.strftime('%Y-%m-%d %H:%M:%S')}) ---\n")
+            except Exception:
+                pass
 
             self.after(0, lambda: self._seed_speed_lbl.configure(text="⚡ -- video/phút"))
             self.after(5000, self._seed_update_speed_label)

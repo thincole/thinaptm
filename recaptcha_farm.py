@@ -1083,6 +1083,12 @@ class ExtensionBrowserPool:
             return False
 
         co = ChromiumOptions()
+        if not get_chrome_for_testing_path():
+            try:
+                import chrome_setup
+                chrome_setup.ensure_chrome_for_testing(log=lambda m: self._log(f"[{email[:16]}] {m}"))
+            except Exception as _e:
+                self._log(f"[{email[:16]}] ⚠️ Không tự tải được Chrome for Testing: {_e}")
         chrome_path = get_chrome_for_testing_path() or get_chrome_path()
         if chrome_path:
             co.set_browser_path(chrome_path)
@@ -1092,6 +1098,10 @@ class ExtensionBrowserPool:
         co.set_argument("--no-first-run")
         co.set_argument("--no-default-browser-check")
         co.set_argument("--disable-blink-features=AutomationControlled")
+        # Chrome chạy 24/7: giới hạn dung lượng cache đĩa ngay từ gốc (mặc định không giới hạn thực
+        # tế, phình dần theo ngày). Không đụng cookie/phiên đăng nhập.
+        co.set_argument("--disk-cache-size=52428800")
+        co.set_argument("--media-cache-size=52428800")
         # Thu nhỏ xuống taskbar ngay khi mở — Chrome không cho JS/extension chặn nút X để hỏi xác
         # nhận trước khi thoát, nên cách thực tế để giảm nguy cơ người dùng bấm nhầm tắt cửa sổ
         # đang chạy là không để nó nằm chắn ngay trước mắt. Vẫn xem lại được bất cứ lúc nào qua

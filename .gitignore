@@ -2,6 +2,9 @@
 accounts.json
 settings.json
 seedvis_settings.json
+proxy_us_*.txt
+rate_override.json
+accounts.backup_*.json
 uploaded_image_cache.json
 *.tmp
 

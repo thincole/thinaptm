@@ -1,20 +1,18 @@
 /**
- * Content script — cau noi giua background.js va injected.js.
- * Inject injected.js vao MAIN world de dung duoc window.grecaptcha.
- * Port tu FlowKit, THEM 1 doan rieng cua ThinAPTM: doc email tai khoan tu
- * URL launcher Python da dieu huong toi (?_tam_email=...), bao 1 lan cho
- * background.js de no tu nhan dien dung tai khoan khi ket noi bridge —
- * ban goc FlowKit khong can cai nay vi coi moi ket noi la ngang hang nhau,
- * ThinAPTM thi 1 tai khoan phai luon di dung tab cua chinh no.
+ * Content script — cầu nối giữa background.js (ISOLATED world) và injected.js (MAIN world).
+ *
+ * MỌI script trong MAIN world (hijack_bypass.js, recaptcha_enterprise.js,
+ * recaptcha__en.js, injected.js) hiện được nạp qua manifest.json content_scripts
+ * với "world": "MAIN" — vượt qua hoàn toàn Trusted Types CSP của Google Flow.
+ * KHÔNG dùng document.createElement('script') nữa.
+ *
+ * Đồng thời duy trì các tính năng đặc thù của ThinAPTM:
+ * 1. Đọc email tài khoản từ URL (?_tam_email=...) để gắn định danh chính xác cho WebSocket.
+ * 2. Tự phát hiện Flow Project UUID từ URL (/project/<uuid>) và tự động bấm "Dự án mới" khi ở màn hình chính.
+ * 3. Chuyển tiếp sự kiện GET_CAPTCHA / CAPTCHA_RESULT và TRPC_MEDIA_URLS.
  */
-(function () {
-  const s = document.createElement('script');
-  s.src = chrome.runtime.getURL('injected.js');
-  s.onload = () => s.remove();
-  (document.head || document.documentElement).appendChild(s);
-})();
 
-// --- Bao email tai khoan cho background.js (chi 1 lan, neu URL co tham so) ---
+// --- Báo email tài khoản cho background.js (chỉ 1 lần, nếu URL có tham số) ---
 try {
   const params = new URLSearchParams(window.location.search);
   const email = params.get('_tam_email');
@@ -23,17 +21,14 @@ try {
   }
 } catch {}
 
-// --- Tu phat hien Flow project UUID tu URL tab + tu bam "Du an moi" neu dang
-// o man hinh chinh (chua vao project nao) — KHONG can nguoi dung tu tay copy
-// UUID dan vao accounts.json, va moi lan chay lai deu tu nhan dung project
-// hien tai (hoac tu tao moi neu dang o man hinh chinh). ---
+// --- Tự phát hiện Flow project UUID từ URL tab + tự bấm "Dự án mới" nếu đang
+// ở màn hình chính (chưa vào project nào) ---
 (function () {
   const PROJECT_RE = /\/project\/([0-9a-fA-F-]{36})/;
-  // Da thu nhieu ngon ngu vi giao dien Flow doi theo tai khoan/khu vuc.
   const NEW_PROJECT_RE = /dự án mới|du an moi|new project|nouveau projet|nuevo proyecto|neues projekt|新規プロジェクト|새 프로젝트|新项目/i;
   let lastProjectId = null;
   let clickAttempts = 0;
-  const MAX_CLICK_ATTEMPTS = 6; // ~ 6 x 5s = 30s trước khi bỏ cuộc, báo lỗi rõ ràng
+  const MAX_CLICK_ATTEMPTS = 6;
 
   function reportProjectId(pid) {
     if (!pid || pid === lastProjectId) return;
@@ -59,9 +54,6 @@ try {
       reportProjectId(m[1]);
       return;
     }
-    // Chưa vào project nào — đang ở màn hình chính. Tự bấm "Dự án mới", thử lại
-    // vài lần (Angular có thể chưa render kịp lúc đầu, hoặc lần bấm đầu không
-    // trúng đúng nút) trước khi bỏ cuộc và báo lỗi rõ ràng cho người dùng tự bấm.
     if (clickAttempts >= MAX_CLICK_ATTEMPTS) return;
     const btn = findNewProjectButton();
     if (btn) {
@@ -76,10 +68,6 @@ try {
     }
   }
 
-  // Chỉ tự dò/tự tạo project cho tab THẬT SỰ do ThinAPTM mở (đã từng biết accountEmail — qua
-  // _tam_email trên URL hoặc người dùng tự nhập ở side panel). Extension giờ được nạp vào MỌI
-  // phiên Chrome (kể cả các phiên login.py chỉ dùng để lấy cookie, không có _tam_email) — nếu
-  // không chặn, tab đăng nhập thường cũng sẽ bị tự bấm "Dự án mới" một cách không mong muốn.
   try {
     chrome.storage.local.get(['accountEmail'], (data) => {
       if (data && data.accountEmail) {
@@ -90,6 +78,7 @@ try {
   } catch {}
 })();
 
+// --- Bridge giải reCAPTCHA giữa background và MAIN world ---
 chrome.runtime.onMessage.addListener((msg, _, reply) => {
   if (msg.type !== 'GET_CAPTCHA') return;
 
@@ -114,5 +103,16 @@ chrome.runtime.onMessage.addListener((msg, _, reply) => {
     detail: { requestId, pageAction },
   }));
 
-  return true; // giu channel mo cho reply bat dong bo
+  return true; // Giữ channel mở cho reply bất đồng bộ
+});
+
+// --- TRPC Media URL Monitor ---
+window.addEventListener('TRPC_MEDIA_URLS', (e) => {
+  const { url, body } = e.detail || {};
+  if (!body) return;
+  chrome.runtime.sendMessage({
+    type: 'TRPC_MEDIA_URLS',
+    trpcUrl: url,
+    body,
+  }).catch(() => {});
 });

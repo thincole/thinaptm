@@ -53,7 +53,7 @@ def _parse_proxy(proxy_str):
     if not proxy_str:
         return None, None, None
     import re
-    s = proxy_str.strip()
+    s = re.sub(r"#[A-Za-z]{2}\s*$", "", proxy_str.strip())   # bỏ nhãn nước '#US' (không phải mật khẩu)
     if '#' in s and (s.startswith("socks") or s.startswith("http")):
         s = s.split('#')[0]
     if s.startswith("socks"):
@@ -82,6 +82,12 @@ def _opts(profile_dir=None, headless=False, proxy_server=None):
     co = ChromiumOptions()
     # Ưu tiên Chrome for Testing (nếu đã tải) — Chrome thường chặn nạp extension unpacked khi bị
     # điều khiển qua CDP (từ Chrome 136-137 trở lên), xem get_chrome_for_testing_path().
+    if not get_chrome_for_testing_path():
+        try:
+            import chrome_setup
+            chrome_setup.ensure_chrome_for_testing()
+        except Exception:
+            pass
     chrome_path = get_chrome_for_testing_path() or get_chrome_path()
     if chrome_path:
         co.set_browser_path(chrome_path)

@@ -17,21 +17,52 @@ from __future__ import annotations
 
 import base64
 import os
+import time
 from typing import Optional
 
 import flow_batch as fb
 import flow_bridge
 import engine as E  # tái dùng download_url() + POLICY_TOKENS/is_policy_reason đã có, không viết lại
+import threading
+
+_CAPTCHA_LOCKS: dict[str, threading.Lock] = {}
+_LAST_CAPTCHA_AT: dict[str, float] = {}
+_LOCKS_GUARD = threading.Lock()
+
+def _get_captcha_lock(email: str) -> threading.Lock:
+    with _LOCKS_GUARD:
+        if email not in _CAPTCHA_LOCKS:
+            _CAPTCHA_LOCKS[email] = threading.Lock()
+        return _CAPTCHA_LOCKS[email]
 
 
 def _rpc(email: str, rpcid: str, freq: str, captcha_action: Optional[str] = None,
          match: Optional[str] = None, timeout: float = 120) -> dict:
-    """Gọi 1 RPC qua bridge, trả nguyên {"status":.., "data":..} hoặc {"error":..}."""
+    """Gọi 1 RPC qua bridge, trả nguyên {"status":.., "data":..} hoặc {"error":..}.
+    Với RPC có captcha_action (upload/gen ảnh/video), dùng khóa riêng theo email
+    và giữ khoảng cách tối thiểu 3.0s giữa các lần mint/gửi trên cùng 1 tài khoản
+    (chuẩn FLOW_GENERATION_MIN_INTERVAL_S và FLOW_GENERATION_MAX_CONCURRENT=1 của FlowKit).
+    """
     params = {"rpcid": rpcid, "freq": freq}
     if captcha_action:
         params["captchaAction"] = captcha_action
     if match:
         params["match"] = match
+
+    if captcha_action:
+        lock = _get_captcha_lock(email)
+        with lock:
+            now = time.monotonic()
+            last = _LAST_CAPTCHA_AT.get(email, 0.0)
+            elapsed = now - last
+            if elapsed < 3.0:
+                time.sleep(3.0 - elapsed)
+            try:
+                res = flow_bridge.call(email, "batch_rpc", params, timeout=timeout)
+            finally:
+                _LAST_CAPTCHA_AT[email] = time.monotonic()
+            return res
+
     return flow_bridge.call(email, "batch_rpc", params, timeout=timeout)
 
 
@@ -51,17 +82,49 @@ def upload_image_ext(email: str, project: str, image_path: str,
     """Upload ảnh qua RPC maseQ. Trả về media_id (str) hoặc sentinel:
     "throttle" | "forbidden" | "vi phạm cs" | "net_fail" | None.
 
-    Map xấp xỉ (ghi rõ vì không khớp 1-1 với vốn từ REST cũ):
-    - mất kết nối bridge / timeout -> "net_fail" (retry mềm, không phải lỗi tài khoản)
-    - UNUSUAL_ACTIVITY / không mint được captcha -> "throttle" (tín hiệu rate/fraud của Google)
+    Tự động tiền xử lý ảnh theo chuẩn FlowKit:
+    - Chuẩn hóa màu sang RGB trên nền trắng (loại bỏ alpha/transparency của PNG/WebP).
+    - Giới hạn kích thước tối đa 2048px (Lanczos) để nén nhẹ payload, chống lỗi 429/[8] RESOURCE_EXHAUSTED.
+    - Lưu định dạng JPEG chất lượng 95 tối ưu hóa.
     """
     try:
+        import io
+        from PIL import Image
         with open(image_path, "rb") as f:
-            b64 = base64.b64encode(f.read()).decode("ascii")
+            raw_bytes = f.read()
+
+        try:
+            img = Image.open(io.BytesIO(raw_bytes))
+            # Chuẩn hóa ảnh: nếu có kênh alpha / transparent / palette thì vẽ trên nền trắng
+            if img.mode in ("RGBA", "LA", "P"):
+                bg = Image.new("RGB", img.size, (255, 255, 255))
+                if img.mode == "P":
+                    img = img.convert("RGBA")
+                mask = img.split()[3] if len(img.split()) > 3 else None
+                bg.paste(img, mask=mask)
+                img = bg
+            elif img.mode != "RGB":
+                img = img.convert("RGB")
+
+            # Giới hạn kích thước tối đa 2048px (chuẩn FlowKit) để payload upload nhẹ & mượt
+            max_dim = 2048
+            if max(img.size) > max_dim:
+                img.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
+
+            buf = io.BytesIO()
+            img.save(buf, format="JPEG", quality=95, optimize=True)
+            upload_bytes = buf.getvalue()
+            mime = "image/jpeg"
+            fname = os.path.splitext(os.path.basename(image_path))[0] + ".jpg"
+        except Exception:
+            upload_bytes = raw_bytes
+            mime = "image/png" if str(image_path).lower().endswith(".png") else "image/jpeg"
+            fname = os.path.basename(image_path)
+
+        b64 = base64.b64encode(upload_bytes).decode("ascii")
     except Exception:
         return None
-    mime = "image/png" if str(image_path).lower().endswith(".png") else "image/jpeg"
-    fname = os.path.basename(image_path)
+
     freq = fb.upload_request(b64, project, mime_type=mime, file_name=fname)
 
     result = _rpc(email, fb.RPC_UPLOAD_IMAGE, freq, captcha_action=fb.CAPTCHA_IMAGE, timeout=timeout)
@@ -70,17 +133,39 @@ def upload_image_ext(email: str, project: str, image_path: str,
     payload, err = _payload_or_none(result, fb.RPC_UPLOAD_IMAGE)
     if err:
         up = err.upper()
-        if "UNUSUAL_ACTIVITY" in up or "CAPTCHA_FAILED" in up or "NO_AT_TOKEN" in up:
+        if ("UNUSUAL_ACTIVITY" in up or "CAPTCHA_FAILED" in up or "NO_AT_TOKEN" in up
+                or "HIJACK" in up or "EXTENSION_HIJACK" in up or "FLOW_TAB_DISCARDED" in up
+                or "NO_FLOW_TAB" in up or "SESSION EXPIRED" in up or "TAB MAY BE ASLEEP" in up
+                or "EMPTY RESPONSE" in up):
             return "throttle"
         if E.is_policy_reason(err):
             return "vi phạm cs"
         if "403" in up or "FORBIDDEN" in up:
             return "forbidden"
+        # "maseQ failed: [8]" = gRPC code 8 RESOURCE_EXHAUSTED: tài khoản/project hết hạn mức upload.
+        if "[8]" in err or "RESOURCE_EXHAUSTED" in up or "429" in up or "THROTTLED" in up:
+            return "throttle"
+        _diag_upload_none(email, project, f"err={err[:600]}")
         return None
     try:
         return fb.read_uploaded_media_id(payload)
-    except fb.FlowBatchError:
+    except fb.FlowBatchError as e:
+        _diag_upload_none(email, project, f"parse={e} payload={str(payload)[:600]}")
         return None
+
+
+def _diag_log(email, project, action, detail):
+    """Ghi nội dung Google trả về vào ext_diag.log để chẩn đoán."""
+    try:
+        p = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ext_diag.log")
+        with open(p, "a", encoding="utf-8") as f:
+            f.write(f"{time.strftime('%H:%M:%S')} {email} [{action}] project={project} {detail}\n")
+    except Exception:
+        pass
+
+
+def _diag_upload_none(email, project, detail):
+    _diag_log(email, project, "upload_image", detail)
 
 
 def submit_video_ext(email: str, project: str, prompt: str, seed, aspect, model: str,
@@ -105,7 +190,11 @@ def submit_video_ext(email: str, project: str, prompt: str, seed, aspect, model:
         return "retry_soft", None
     payload, err = _payload_or_none(result, fb.RPC_GEN_VIDEO)
     if err:
+        _diag_log(email, project, "submit_video", f"err={err[:600]}")
         up = err.upper()
+        if "EXTENSION_HIJACK" in up or "HIJACK" in up:
+            _diag_log(email, project, "submit_video", f"HIJACK DETECTED: {err[:200]}")
+            return "unusual", None
         if "UNUSUAL_ACTIVITY" in up:
             return "unusual", None
         if "QUOTA_REACHED" in up or "QUOTA" in up:
@@ -114,8 +203,12 @@ def submit_video_ext(email: str, project: str, prompt: str, seed, aspect, model:
             return "vi phạm cs", None
         if "MODEL_ACCESS_DENIED" in up:
             return "MODEL_ACCESS_DENIED", None
-        if "CAPTCHA_FAILED" in up or "NO_AT_TOKEN" in up:
+        if ("CAPTCHA_FAILED" in up or "NO_AT_TOKEN" in up or "FLOW_TAB_DISCARDED" in up
+                or "NO_FLOW_TAB" in up or "SESSION EXPIRED" in up or "TAB MAY BE ASLEEP" in up
+                or "EMPTY RESPONSE" in up):
             return "retry_soft", None
+        if "429" in up or "RESOURCE_EXHAUSTED" in up or "[8]" in err or "THROTTLED" in up:
+            return "throttle", None
         return "failed", None
     try:
         operation = fb.read_operation(payload)
@@ -216,7 +309,13 @@ def generate_image_ext(email: str, project: str, prompt: str, seed: Optional[int
     payload, err = _payload_or_none(result, fb.RPC_GEN_IMAGE)
     if err:
         up = err.upper()
-        if "UNUSUAL_ACTIVITY" in up or "CAPTCHA_FAILED" in up or "NO_AT_TOKEN" in up:
+        if "EXTENSION_HIJACK" in up or "HIJACK" in up:
+            return "throttle", None
+        if ("UNUSUAL_ACTIVITY" in up or "CAPTCHA_FAILED" in up or "NO_AT_TOKEN" in up
+                or "FLOW_TAB_DISCARDED" in up or "NO_FLOW_TAB" in up or "SESSION EXPIRED" in up
+                or "TAB MAY BE ASLEEP" in up or "EMPTY RESPONSE" in up):
+            return "throttle", None
+        if "429" in up or "RESOURCE_EXHAUSTED" in up or "THROTTLED" in up:
             return "throttle", None
         if "QUOTA_REACHED" in up or "QUOTA" in up:
             return "quota_hard", None
@@ -230,4 +329,17 @@ def generate_image_ext(email: str, project: str, prompt: str, seed: Optional[int
         return "failed", None
     except fb.FlowBatchError:
         return "failed", None
+
+
+def create_project_ext(email: str, project_name: str = "ThinAPTM", timeout: float = 60) -> Optional[str]:
+    """Tạo project mới qua RPC jHPbke bằng batchexecute nếu tài khoản chưa có project."""
+    freq = fb.create_project_request(project_name)
+    result = _rpc(email, fb.RPC_CREATE_PROJECT, freq, timeout=timeout)
+    payload, err = _payload_or_none(result, fb.RPC_CREATE_PROJECT)
+    if err or not payload:
+        return None
+    try:
+        return fb.read_created_project(payload)
+    except fb.FlowBatchError:
+        return None
 

@@ -2,7 +2,7 @@
 Thìn Aptm — Tạo VIDEO Google Flow (android_bypass). GUI 3 tab: Tài khoản / Tạo video / Hàng đợi.
 Chạy: SETUP.bat (cài đủ) rồi CHAY.bat.
 """
-import os, sys, json, time, threading, traceback, queue, random, collections, urllib.request, urllib.parse, uuid
+import os, sys, json, re, time, threading, traceback, queue, random, collections, urllib.request, urllib.parse, uuid
 from concurrent.futures import ThreadPoolExecutor
 
 try:
@@ -15,6 +15,10 @@ HERE = os.path.dirname(os.path.abspath(__file__)); sys.path.insert(0, HERE)
 import engine as E
 import engine_ext as EXT  # chế độ Extension (batchexecute qua trình duyệt thật) — xem plan
 try:
+    import engine_google_api as GAPI  # chế độ Official Google Vertex AI / Gemini API (Pay-as-you-go)
+except Exception:
+    GAPI = None
+try:
     import login as L
 except Exception:
     L = None
@@ -23,7 +27,7 @@ try:
 except Exception:
     SV = None
 
-APP_VERSION = "ThinAPTM 1.2.36"
+APP_VERSION = "ThinAPTM 1.2.37"
 ACC_FILE = os.path.join(HERE, "accounts.json")
 IMG_EXT = (".jpg", ".jpeg", ".png", ".webp", ".bmp")
 ctk.set_appearance_mode("light"); ctk.set_default_color_theme("blue")
@@ -85,6 +89,16 @@ def save_accs(a):
     json.dump(a, open(ACC_FILE, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
 
 SETTINGS_FILE = os.path.join(HERE, "settings.json")
+
+def _is_own_chrome_cmd(cmd_lower):
+    """Chrome này có phải do CHÍNH ThinAPTM (thư mục này) mở không? Chỉ tính khi command line
+    chứa đường dẫn _profiles/ hoặc chrome_for_testing/ của thư mục cài đặt này. Trước đây nhận
+    diện quá rộng (chỉ cần 'remote-debugging-port' / 'drissionpage' / iron.exe / tiến trình phụ
+    --type=) nên dọn dẹp diệt nhầm Chrome của SeedVis/AutoSeedvis và Chrome cá nhân."""
+    base = os.path.normcase(os.path.abspath(HERE)).lower()
+    c = (cmd_lower or "").replace("/", "\\")
+    return (os.path.join(base, "_profiles") in c) or (os.path.join(base, "chrome_for_testing") in c)
+
 
 def load_settings():
     try:
@@ -287,6 +301,21 @@ def _dur_label(secs):
     return f"{int(secs // 60)}p"
 
 
+DEFAULT_PROXY_COUNTRY = "VN"    # proxy KHÔNG có nhãn nước (#XX) được coi là nước này (23 proxy cũ đều VN)
+
+
+def proxy_country(proxy_str):
+    """Nước của proxy theo nhãn '#XX' (2 chữ cái) ở cuối chuỗi, vd 'ip:port:u:p#US' -> 'US'.
+    Không có nhãn -> DEFAULT_PROXY_COUNTRY. Nhãn số như '#0' (WARP socks5) KHÔNG phải nước."""
+    m = re.search(r"#([A-Za-z]{2})\s*$", str(proxy_str or ""))
+    return m.group(1).upper() if m else DEFAULT_PROXY_COUNTRY
+
+
+def strip_proxy_tag(proxy_str):
+    """Bỏ nhãn nước '#XX' ở cuối để phần xác thực (user/pass) không dính '#US'."""
+    return re.sub(r"#[A-Za-z]{2}\s*$", "", str(proxy_str or "").strip())
+
+
 class ProxyPool:
     """Pool proxy dùng chung cho tất cả AccountState. Thread-safe.
     Hỗ trợ: ip:port, ip:port:user:pass, http://user:pass@ip:port"""
@@ -389,7 +418,7 @@ class ProxyPool:
         """
         if not proxy_str:
             return None
-        s = proxy_str.strip()
+        s = strip_proxy_tag(proxy_str)
         # Strip hash fragment (dùng cho WARP copies: socks5://127.0.0.1:40000#0)
         if '#' in s and (s.startswith("socks") or s.startswith("http")):
             s = s.split('#')[0]
@@ -424,10 +453,13 @@ class ProxyPool:
                 url = f"http://{s}"
         return {"http": url, "https": url}
 
-    def assign(self, email):
-        """Gán 1 proxy chưa ai dùng cho email. Trả proxy string hoặc None."""
+    def assign(self, email, country=None):
+        """Gán 1 proxy chưa ai dùng cho email. Trả proxy string hoặc None.
+        CHỈ chọn trong 1 nước (country, mặc định DEFAULT_PROXY_COUNTRY) — không bao giờ tự gán
+        proxy khác nước cho tài khoản chưa có proxy lưu sẵn (đổi nước = Google nghi đăng nhập lạ)."""
         if not email:
             return None
+        country = (country or DEFAULT_PROXY_COUNTRY).upper()
         email = str(email).strip().lower()
         with self._lock:
             now = time.time()
@@ -439,18 +471,24 @@ class ProxyPool:
             # Tìm proxy chưa ai dùng + chưa dead + chưa cooling + CHƯA từng bị đánh dấu cháy
             # (hoặc đã cháy nhưng nguội quá FLAGGED_PROXY_TTL rồi)
             for p in self._alive:
+                if proxy_country(p) != country:
+                    continue
                 if p not in self._reverse and p not in self._cooldown and not self._is_flagged_locked(p):
                     self._assigned[email] = p
                     self._reverse[p] = email
                     return p
             # Fallback: nếu tất cả (chưa cháy) đều cooling, bỏ qua cooldown nhưng vẫn né proxy cháy
             for p in self._alive:
+                if proxy_country(p) != country:
+                    continue
                 if p not in self._reverse and not self._is_flagged_locked(p):
                     self._assigned[email] = p
                     self._reverse[p] = email
                     return p
             # Fallback cuối: hết proxy sạch thật sự, đành chấp nhận cả proxy đã cháy còn hơn không có
             for p in self._alive:
+                if proxy_country(p) != country:
+                    continue
                 if p not in self._reverse:
                     self._assigned[email] = p
                     self._reverse[p] = email
@@ -498,8 +536,11 @@ class ProxyPool:
                 self._reverse.pop(old, None)
                 self._dead.add(old)
                 self._alive = [p for p in self._alive if p != old]
-            # Gán proxy mới
+            # Gán proxy mới (cùng nước với proxy vừa chết)
+            _c = proxy_country(old) if old else DEFAULT_PROXY_COUNTRY
             for p in self._alive:
+                if proxy_country(p) != _c:
+                    continue
                 if p not in self._reverse:
                     self._assigned[email] = p
                     self._reverse[p] = email
@@ -520,12 +561,16 @@ class ProxyPool:
             now = time.time()
             self._cooldown = {p: t for p, t in self._cooldown.items() if t > now}
             old = self._assigned.get(email)
+            # Chỉ xoay trong CÙNG nước với proxy đang dùng (không nhảy VN <-> US)
+            country = proxy_country(old) if old else DEFAULT_PROXY_COUNTRY
             # Đưa proxy cũ vào cooldown để TK khác không nhận lại ngay
             if old:
                 self._cooldown[old] = now + (cooldown if cooldown is not None else self.PROXY_COOL_SEC)
             # Tìm proxy khác: chưa ai dùng + khác proxy cũ + chưa cooling + CHƯA từng bị đánh dấu cháy
             # (hoặc đã cháy nhưng nguội quá FLAGGED_PROXY_TTL rồi)
             for p in self._alive:
+                if proxy_country(p) != country:
+                    continue
                 if p not in self._reverse and p != old and p not in self._cooldown and not self._is_flagged_locked(p):
                     if old:
                         self._reverse.pop(old, None)
@@ -534,6 +579,8 @@ class ProxyPool:
                     return p, old
             # Fallback: bỏ qua cooldown nhưng vẫn né proxy cháy
             for p in self._alive:
+                if proxy_country(p) != country:
+                    continue
                 if p not in self._reverse and p != old and not self._is_flagged_locked(p):
                     if old:
                         self._reverse.pop(old, None)
@@ -542,6 +589,8 @@ class ProxyPool:
                     return p, old
             # Fallback cuối: hết proxy sạch, đành chấp nhận cả proxy đã cháy còn hơn không có
             for p in self._alive:
+                if proxy_country(p) != country:
+                    continue
                 if p not in self._reverse and p != old:
                     if old:
                         self._reverse.pop(old, None)
@@ -582,6 +631,44 @@ class ProxyPool:
             return len(self._all) > 0
 
 
+RATE_OVERRIDE_FILE = os.path.join(HERE, "rate_override.json")
+_rate_override_cache = {"t": 0.0, "mtime": None, "data": {}}
+_rate_override_lock = threading.Lock()
+
+
+def _rate_override_for(email):
+    """Tốc độ cố định (video/10p) đặt SỐNG cho 1 tài khoản qua rate_override.json, dạng
+    {"email@gmail.com": 60}. Cache 5s, file hỏng/không có → None. Xoá dòng/xoá file để trả về điều tốc
+    tự động. KHÔNG có giới hạn trên."""
+    now = time.time()
+    with _rate_override_lock:
+        c = _rate_override_cache
+        if now - c["t"] >= 5.0:
+            c["t"] = now
+            try:
+                m = os.path.getmtime(RATE_OVERRIDE_FILE)
+                if m != c["mtime"]:
+                    with open(RATE_OVERRIDE_FILE, "r", encoding="utf-8") as f:
+                        raw = json.load(f)
+                    c["data"] = {str(k).strip().lower(): int(v) for k, v in raw.items()
+                                 if isinstance(v, (int, float)) and v >= 1}
+                    c["mtime"] = m
+            except FileNotFoundError:
+                c["data"], c["mtime"] = {}, None
+            except Exception:
+                pass          # file đang ghi dở/hỏng: giữ nguyên giá trị cũ
+        return c["data"].get(str(email or "").strip().lower())
+
+
+def initial_upload_threads(acc, is_aimd, rate_limit):
+    """Số luồng upload lúc bắt đầu chạy. AIMD bật: kẹp theo trần AIMD; AIMD tắt (cài tay): GIỮ NGUYÊN
+    số đã lưu (mặc định 2 nếu chưa có)."""
+    if is_aimd:
+        n = max(1, min(20, int(acc.get("upload_threads", UPLOAD_MIN_THREADS))))
+        return min(n, min(UPLOAD_MAX_THREADS, rate_limit // 10 + 1))
+    return max(1, min(20, int(acc.get("upload_threads", 2))))
+
+
 class AccountState:
     """1 tài khoản trong pool + trạng thái runtime (auth, cooldown, cache ảnh). Nhiều worker dùng chung."""
     def __init__(self, acc, submit_max=SUBMIT_MAX):
@@ -618,6 +705,16 @@ class AccountState:
         _g = acc.get("rate_gov") if isinstance(acc.get("rate_gov"), dict) else {}
         _now = time.time()
         self.rate_limit = int(min(RATE_HARD_MAX, max(RATE_FLOOR, _g.get("limit", RATE_START))))
+        # CHẾ ĐỘ THÍ NGHIỆM (chỉ đặt tay trong accounts.json, tài khoản không có khoá này chạy như cũ):
+        # "rate_fixed": N → tốc độ cố định N video/10p, KHÔNG bị cắt khi gắn cờ, KHÔNG tự tăng — để đo
+        # ảnh hưởng của số luồng/IP ở 1 mức tốc độ không đổi (nếu không, mỗi cờ cắt tốc độ ×0.75 nên
+        # thí nghiệm lệch dần về mức sàn). KHÔNG giới hạn trên (tự chịu rủi ro gắn cờ).
+        # Đổi SỐNG không cần tắt app: ghi vào rate_override.json (xem _rate_override_for).
+        _rf = acc.get("rate_fixed")
+        self._rate_fixed_acc = int(max(1, _rf)) if isinstance(_rf, (int, float)) and _rf else None   # KHÔNG giới hạn trên
+        _ov = _rate_override_for(self.email) if hasattr(self, "email") else None
+        if self._rate_fixed_acc or _ov:
+            self.rate_limit = int(_ov or self._rate_fixed_acc)
         self.rate_ceiling = _g.get("ceiling")          # None cho tới lần bị gắn cờ đầu tiên
         self.last_unusual_ts = float(_g.get("last_unusual", 0.0))
         self.unusual_count = int(_g.get("unusual_count", 0))
@@ -632,8 +729,10 @@ class AccountState:
             # là an toàn, khiến bật AIMD lên mà luồng vẫn "kẹt" ở mức cũ không được quản lý.
             _cap = min(UPLOAD_MAX_THREADS, self.rate_limit // 10 + 1)
             if self.upload_threads > _cap:
+                # CHỈ kẹp trong RAM — KHÔNG ghi ngược vào acc/accounts.json. Trước đây ghi đè luôn:
+                # __init__ luôn coi tài khoản là AIMD nên số luồng cài tay (vd 8, AIMD tắt) bị kẹp về 2
+                # và lưu mất, bảng pool tạo AccountState mới mỗi 2s cũng gây đúng hiệu ứng đó.
                 self.upload_threads = _cap
-                acc["upload_threads"] = self.upload_threads
         self.upload_inflight = 0
         self._upload_ok_streak = 0
         self.run_started_at = _now
@@ -801,10 +900,21 @@ class AccountState:
         while dq and now - dq[0] >= RATE_WINDOW:
             dq.popleft()
 
+    @property
+    def rate_fixed(self):
+        """Tốc độ cố định (thí nghiệm): rate_override.json (đổi sống) ưu tiên hơn accounts.json."""
+        return _rate_override_for(self.email) or getattr(self, "_rate_fixed_acc", None)
+
+    def _sync_rate_fixed(self):
+        rf = self.rate_fixed
+        if rf and self.rate_limit != rf:
+            self.rate_limit = int(rf)
+
     def _rate_wait_locked(self, now):
         """Số giây còn phải chờ trước khi được cấp 1 slot submit. Phải gọi trong self._rate_lock.
         Gồm 2 ràng buộc: (1) giãn đều + jitter ±30% quanh chu kỳ 600s/rate_limit theo _next_slot_at,
         (2) cửa sổ trượt cứng — không quá rate_limit submit trong bất kỳ 600 giây nào."""
+        self._sync_rate_fixed()
         self._prune_submits(now)
         wait_pace = max(0.0, self._next_slot_at - now)
         wait_window = 0.0
@@ -867,11 +977,12 @@ class AccountState:
                 self._prune_submits(now)
                 observed = len(self.submit_times)
                 prev_limit = self.rate_limit
-                if observed >= prev_limit:
-                    self.rate_ceiling = max(RATE_FLOOR, round(observed * RATE_CEIL_SAFETY))
-                elif self.rate_ceiling is not None:
-                    self.rate_ceiling = max(RATE_FLOOR, self.rate_ceiling)
-                self.rate_limit = max(RATE_FLOOR, round(prev_limit * RATE_CUT))
+                if not getattr(self, "rate_fixed", None):
+                    if observed >= prev_limit:
+                        self.rate_ceiling = max(RATE_FLOOR, round(observed * RATE_CEIL_SAFETY))
+                    elif self.rate_ceiling is not None:
+                        self.rate_ceiling = max(RATE_FLOOR, self.rate_ceiling)
+                    self.rate_limit = max(RATE_FLOOR, round(prev_limit * RATE_CUT))
                 self._save_rate_gov()
             else:
                 self._prune_submits(now)
@@ -927,6 +1038,8 @@ class AccountState:
         Cứ mỗi CEIL_RELAX_EVERY giây chạy êm thì nới trần đã học +1 — dần lấy lại tốc độ theo thời gian
         sau khi bị gắn cờ, thay vì bị giam vĩnh viễn ở mức thấp. KHÔNG đụng tới upload_threads (việc đó
         do on_upload_ok đảm nhiệm). Trả True nếu vừa tăng được rate_limit."""
+        if getattr(self, "rate_fixed", None):
+            return False
         now = time.time()
         changed = False
         dirty = False
@@ -1203,6 +1316,7 @@ class App(ctk.CTk):
         self._run_t0 = 0.0; self._eta_jobs = []; self._run_done0 = 0   # để tính tốc độ + ETA
         # Gemini & Groq: phân phối key xoay vòng (Round-Robin) đều cho tất cả các luồng
         self.gemini_keys = self.settings.get("gemini_keys", [])
+        self.google_api_cfg = GAPI.normalize_config(self.settings.get("google_api"), self.gemini_keys) if GAPI else {}
         self._gemini_bad = set()       # key sai/hết quyền -> loại
         self._gemini_lock = threading.Lock()
         self._gemini_active = []       # danh sách key dùng cho phiên chạy hiện tại
@@ -1787,12 +1901,317 @@ class App(ctk.CTk):
         except Exception:
             pass
 
+    def _get_google_api_cfg(self):
+        """Đọc cấu hình Google API (Vertex AI / Gemini API) đã chuẩn hóa, tự fallback sang gemini_keys chung."""
+        fallback_keys = list(getattr(self, "gemini_keys", []) or [])
+        try:
+            if hasattr(self, "txt_gemini"):
+                ui_keys = [l.strip() for l in self.txt_gemini.get("1.0", "end").splitlines() if l.strip()]
+                if ui_keys:
+                    fallback_keys = ui_keys
+        except Exception:
+            pass
+        if GAPI is None:
+            return {}
+        return GAPI.normalize_config(getattr(self, "google_api_cfg", None) or self.settings.get("google_api"), fallback_keys)
+
+    def _make_google_api_state(self, cfg):
+        """Tạo AccountState ảo cho chế độ Google API chính thức (không đụng accounts.json/cookie/proxy)."""
+        provider = cfg.get("provider", "vertex")
+        model = GAPI.active_model(cfg) if GAPI else "veo"
+        label = f"Vertex:{model}" if provider == "vertex" else f"Gemini:{model}"
+        workers = max(1, int(cfg.get("workers", 4)))
+        acc_stub = {
+            "id": label,
+            "email": label,
+            "enabled": True,
+            "role": "main",
+            "cookie": "",
+            "status": "ok",
+            "use_aimd": False,
+            "upload_threads": max(1, workers),
+        }
+        st = AccountState(acc_stub, submit_max=float(workers))
+        st.is_google_api = True
+        st.use_aimd = False
+        st.is_warmed_up = True
+        st.max_busy = workers
+        st.submit_limit = float(workers)
+        st.upload_threads = workers
+        st.get_current_max_busy = lambda _w=workers: _w
+        st.break_due = lambda: False
+        st.rate_wait_seconds = lambda: 0.0
+        st.on_video_ok = lambda: False
+        st.ensure_auth = lambda force=False: True
+        st.ensure_auth_ext = lambda: True
+        return st
+
+    def _refresh_google_api_labels(self):
+        """Cập nhật nhãn trạng thái trên cả 3 tab sau khi lưu cài đặt Google API."""
+        try:
+            if hasattr(self, "_q_gen_mode"):
+                self._on_q_gen_mode_change(self._q_gen_mode.get())
+            if hasattr(self, "_sp_gen_mode"):
+                self._on_sp_gen_mode_change(self._sp_gen_mode.get())
+            if hasattr(self, "_sv_gen_mode"):
+                self._on_sv_gen_mode_change(self._sv_gen_mode.get())
+        except Exception:
+            pass
+
+    def _open_google_api_dialog(self):
+        """Mở cửa sổ cấu hình Official Google Vertex AI / Gemini API (Pay-as-you-go)."""
+        if GAPI is None:
+            messagebox.showerror("Thiếu module", "Không tải được module engine_google_api.py.")
+            return
+        cfg = self._get_google_api_cfg()
+        saved_raw = self.settings.get("google_api") if isinstance(self.settings.get("google_api"), dict) else {}
+
+        dlg = ctk.CTkToplevel(self)
+        dlg.title("☁️ Cài đặt Google Vertex AI / Gemini API (Pay-as-you-go)")
+        dlg.geometry("760x720")
+        dlg.minsize(700, 620)
+        dlg.transient(self)
+        dlg.grab_set()
+        dlg.configure(fg_color=BG)
+
+        scroll = ctk.CTkScrollableFrame(dlg, fg_color="transparent")
+        scroll.pack(fill="both", expand=True, padx=14, pady=(10, 6))
+
+        # --- Header ---
+        hdr = ctk.CTkFrame(scroll, fg_color=CARD, corner_radius=10)
+        hdr.pack(fill="x", pady=(0, 8))
+        ctk.CTkLabel(hdr, text="☁️ Official Google Video API (Pay-as-you-go)",
+                     font=("", 15, "bold"), text_color=AC).pack(anchor="w", padx=14, pady=(10, 2))
+        ctk.CTkLabel(
+            hdr,
+            text="Chạy trực tiếp qua Google Cloud Vertex AI (Veo 3.1 GA) hoặc Gemini API (Omni 1.2 Flash / Veo).\n"
+                 "Không cần tài khoản Gmail Flow, không cần cookie, không cần proxy hay reCAPTCHA.",
+            font=("", 11), text_color=T2, justify="left",
+        ).pack(anchor="w", padx=14, pady=(0, 10))
+
+        # --- Chọn Provider ---
+        pcard = ctk.CTkFrame(scroll, fg_color=CARD, corner_radius=10)
+        pcard.pack(fill="x", pady=(0, 8))
+        prow = ctk.CTkFrame(pcard, fg_color="transparent")
+        prow.pack(fill="x", padx=14, pady=10)
+        ctk.CTkLabel(prow, text="Nhà cung cấp:", font=("", 12, "bold"), text_color=T1).pack(side="left", padx=(0, 10))
+        var_provider = ctk.StringVar(value="Vertex AI (Veo 3.1 GA)" if cfg["provider"] == "vertex" else "Gemini API (AI Studio)")
+
+        # --- Card Vertex AI ---
+        vcard = ctk.CTkFrame(scroll, fg_color=CARD, corner_radius=10)
+        ctk.CTkLabel(vcard, text="☁️ Cấu hình Google Cloud Vertex AI (Khuyên dùng cho Veo 3.1 GA)",
+                     font=("", 12, "bold"), text_color=T1).pack(anchor="w", padx=14, pady=(10, 4))
+
+        vr1 = ctk.CTkFrame(vcard, fg_color="transparent"); vr1.pack(fill="x", padx=14, pady=3)
+        ctk.CTkLabel(vr1, text="GCP Project ID:", font=("", 11), width=130, anchor="w").pack(side="left")
+        ent_vproj = ctk.CTkEntry(vr1, placeholder_text="vd: my-gcp-project-123456")
+        ent_vproj.pack(side="left", fill="x", expand=True, padx=(0, 10))
+        if cfg["vertex_project_id"]:
+            ent_vproj.insert(0, cfg["vertex_project_id"])
+        ctk.CTkLabel(vr1, text="Location:", font=("", 11)).pack(side="left", padx=(0, 4))
+        opt_vloc = ctk.CTkComboBox(vr1, values=GAPI.VERTEX_LOCATIONS, width=140)
+        opt_vloc.pack(side="left")
+        opt_vloc.set(cfg["vertex_location"] or "us-central1")
+
+        vr2 = ctk.CTkFrame(vcard, fg_color="transparent"); vr2.pack(fill="x", padx=14, pady=3)
+        ctk.CTkLabel(vr2, text="Service Account JSON:", font=("", 11), width=130, anchor="w").pack(side="left")
+        ent_vsa = ctk.CTkEntry(vr2, placeholder_text="Đường dẫn file .json (bỏ trống nếu dùng gcloud ADC hoặc Express Key)")
+        ent_vsa.pack(side="left", fill="x", expand=True, padx=(0, 6))
+        if cfg["vertex_sa_json"]:
+            ent_vsa.insert(0, cfg["vertex_sa_json"])
+        def _browse_sa():
+            p = filedialog.askopenfilename(title="Chọn file Service Account JSON", filetypes=[("JSON files", "*.json"), ("All files", "*.*")], parent=dlg)
+            if p:
+                ent_vsa.delete(0, "end")
+                ent_vsa.insert(0, p)
+        ctk.CTkButton(vr2, text="Chọn file", width=76, height=28, fg_color="#1565C0", hover_color="#0D47A1",
+                      command=_browse_sa).pack(side="left")
+
+        vr3 = ctk.CTkFrame(vcard, fg_color="transparent"); vr3.pack(fill="x", padx=14, pady=3)
+        ctk.CTkLabel(vr3, text="Vertex Express Key:", font=("", 11), width=130, anchor="w").pack(side="left")
+        ent_vkey = ctk.CTkEntry(vr3, placeholder_text="(Tùy chọn) Chỉ nhập nếu dùng Vertex AI Express Mode API Key", show="*")
+        ent_vkey.pack(side="left", fill="x", expand=True)
+        if cfg["vertex_api_key"]:
+            ent_vkey.insert(0, cfg["vertex_api_key"])
+
+        vr4 = ctk.CTkFrame(vcard, fg_color="transparent"); vr4.pack(fill="x", padx=14, pady=3)
+        ctk.CTkLabel(vr4, text="GCS Output Bucket:", font=("", 11), width=130, anchor="w").pack(side="left")
+        ent_vgcs = ctk.CTkEntry(vr4, placeholder_text="(Tùy chọn) gs://my-bucket/veo-out/ — bỏ trống để nhận MP4 trực tiếp")
+        ent_vgcs.pack(side="left", fill="x", expand=True)
+        if cfg["vertex_gcs_uri"]:
+            ent_vgcs.insert(0, cfg["vertex_gcs_uri"])
+
+        vr5 = ctk.CTkFrame(vcard, fg_color="transparent"); vr5.pack(fill="x", padx=14, pady=(3, 10))
+        ctk.CTkLabel(vr5, text="Model Vertex AI:", font=("", 11), width=130, anchor="w").pack(side="left")
+        cmb_vmodel = ctk.CTkComboBox(vr5, values=GAPI.VERTEX_MODELS, width=280)
+        cmb_vmodel.pack(side="left", padx=(0, 8))
+        cmb_vmodel.set(cfg["vertex_model"])
+        ctk.CTkLabel(vr5, text="(Có thể nhập tay model ID mới)", font=("", 10), text_color=T2).pack(side="left")
+
+        # --- Card Gemini API ---
+        gcard = ctk.CTkFrame(scroll, fg_color=CARD, corner_radius=10)
+        ctk.CTkLabel(gcard, text="✨ Cấu hình Gemini API (AI Studio — Pay-as-you-go API Keys)",
+                     font=("", 12, "bold"), text_color=T1).pack(anchor="w", padx=14, pady=(10, 2))
+        ctk.CTkLabel(gcard, text="Mỗi dòng 1 API Key (để trống sẽ tự dùng danh sách Gemini Keys chung của app):",
+                     font=("", 10), text_color=T2).pack(anchor="w", padx=14)
+        txt_gkeys = ctk.CTkTextbox(gcard, height=84, font=("Consolas", 11))
+        txt_gkeys.pack(fill="x", padx=14, pady=(2, 6))
+        saved_gkeys = saved_raw.get("gemini_api_keys", [])
+        if isinstance(saved_gkeys, list) and saved_gkeys:
+            txt_gkeys.insert("1.0", "\n".join(saved_gkeys))
+
+        gr2 = ctk.CTkFrame(gcard, fg_color="transparent"); gr2.pack(fill="x", padx=14, pady=(2, 10))
+        ctk.CTkLabel(gr2, text="Model Gemini API:", font=("", 11), width=130, anchor="w").pack(side="left")
+        cmb_gmodel = ctk.CTkComboBox(gr2, values=GAPI.GEMINI_VIDEO_MODELS, width=280)
+        cmb_gmodel.pack(side="left", padx=(0, 8))
+        cmb_gmodel.set(cfg["gemini_model"])
+        ctk.CTkLabel(gr2, text="(Omni 1.2 Flash hỗ trợ 3-15s + âm thanh)", font=("", 10), text_color=T2).pack(side="left")
+
+        # --- Card Tham số Video & Luồng ---
+        tcard = ctk.CTkFrame(scroll, fg_color=CARD, corner_radius=10)
+        ctk.CTkLabel(tcard, text="🎬 Tham số Video & Tốc độ xử lý",
+                     font=("", 12, "bold"), text_color=T1).pack(anchor="w", padx=14, pady=(10, 4))
+
+        tr1 = ctk.CTkFrame(tcard, fg_color="transparent"); tr1.pack(fill="x", padx=14, pady=4)
+        ctk.CTkLabel(tr1, text="Độ phân giải:", font=("", 11)).pack(side="left")
+        opt_res = ctk.CTkOptionMenu(tr1, values=["360p", "720p", "1080p", "4k"], width=95)
+        opt_res.pack(side="left", padx=(4, 14))
+        opt_res.set(cfg["resolution"])
+
+        ctk.CTkLabel(tr1, text="Thời lượng 1 clip:", font=("", 11)).pack(side="left")
+        opt_dur = ctk.CTkOptionMenu(tr1, values=["4s", "6s", "8s", "10s", "15s"], width=85)
+        opt_dur.pack(side="left", padx=(4, 14))
+        _d_str = f"{cfg['duration_seconds']}s"
+        opt_dur.set(_d_str if _d_str in ("4s", "6s", "8s", "10s", "15s") else "8s")
+
+        var_audio = ctk.BooleanVar(value=cfg["generate_audio"])
+        ctk.CTkCheckBox(tr1, text="🔊 Tạo âm thanh gốc (Native Audio)", variable=var_audio,
+                        font=("", 11), checkbox_width=18, checkbox_height=18).pack(side="left", padx=(4, 0))
+
+        tr2 = ctk.CTkFrame(tcard, fg_color="transparent"); tr2.pack(fill="x", padx=14, pady=(4, 10))
+        ctk.CTkLabel(tr2, text="Số luồng song song:", font=("", 11)).pack(side="left")
+        ent_workers = ctk.CTkEntry(tr2, width=60, font=("Consolas", 12))
+        ent_workers.pack(side="left", padx=(4, 14))
+        ent_workers.insert(0, str(cfg["workers"]))
+
+        ctk.CTkLabel(tr2, text="Giãn cách submit (s):", font=("", 11)).pack(side="left")
+        ent_spacing = ctk.CTkEntry(tr2, width=60, font=("Consolas", 12))
+        ent_spacing.pack(side="left", padx=(4, 14))
+        ent_spacing.insert(0, str(cfg["submit_spacing"]))
+
+        ctk.CTkLabel(tr2, text="Person Gen:", font=("", 11)).pack(side="left")
+        opt_pg = ctk.CTkOptionMenu(tr2, values=["allow_adult", "dont_allow"], width=120)
+        opt_pg.pack(side="left", padx=(4, 0))
+        opt_pg.set(cfg["person_generation"] if cfg["person_generation"] in ("allow_adult", "dont_allow") else "allow_adult")
+
+        # --- Toggle hiển thị card theo Provider ---
+        def _switch_provider(val=None):
+            is_v = "Vertex" in var_provider.get()
+            vcard.pack_forget()
+            gcard.pack_forget()
+            tcard.pack_forget()
+            if is_v:
+                vcard.pack(fill="x", pady=(0, 8))
+            else:
+                gcard.pack(fill="x", pady=(0, 8))
+            tcard.pack(fill="x", pady=(0, 8))
+
+        seg_prov = ctk.CTkSegmentedButton(
+            prow,
+            values=["Vertex AI (Veo 3.1 GA)", "Gemini API (AI Studio)"],
+            variable=var_provider,
+            command=_switch_provider,
+            font=("", 11, "bold"),
+        )
+        seg_prov.pack(side="left")
+        _switch_provider()
+
+        # --- Nhãn kết quả Test ---
+        lbl_test = ctk.CTkLabel(dlg, text="", font=("", 11), text_color=T2, wraplength=710, justify="left")
+        lbl_test.pack(fill="x", padx=16, pady=(2, 4))
+
+        def _collect_cfg():
+            try:
+                dur_val = int(opt_dur.get().replace("s", "").strip())
+            except Exception:
+                dur_val = 8
+            try:
+                wk_val = max(1, min(32, int(ent_workers.get().strip() or "4")))
+            except Exception:
+                wk_val = 4
+            try:
+                sp_val = max(0.0, min(60.0, float(ent_spacing.get().strip() or "1.5")))
+            except Exception:
+                sp_val = 1.5
+            raw_gkeys = [l.strip() for l in txt_gkeys.get("1.0", "end").splitlines() if l.strip()]
+            return {
+                "provider": "vertex" if "Vertex" in var_provider.get() else "gemini",
+                "vertex_project_id": ent_vproj.get().strip(),
+                "vertex_location": opt_vloc.get().strip() or "us-central1",
+                "vertex_sa_json": ent_vsa.get().strip(),
+                "vertex_api_key": ent_vkey.get().strip(),
+                "vertex_gcs_uri": ent_vgcs.get().strip(),
+                "vertex_model": cmb_vmodel.get().strip() or GAPI.VERTEX_MODELS[0],
+                "gemini_api_keys": raw_gkeys,
+                "gemini_model": cmb_gmodel.get().strip() or GAPI.GEMINI_VIDEO_MODELS[0],
+                "resolution": opt_res.get().strip() or "720p",
+                "duration_seconds": dur_val,
+                "generate_audio": bool(var_audio.get()),
+                "person_generation": opt_pg.get().strip() or "allow_adult",
+                "workers": wk_val,
+                "submit_spacing": sp_val,
+            }
+
+        def _do_test():
+            cur = _collect_cfg()
+            fallback_k = [l.strip() for l in self.txt_gemini.get("1.0", "end").splitlines() if l.strip()] if hasattr(self, "txt_gemini") else self.gemini_keys
+            lbl_test.configure(text="⏳ Đang kiểm tra kết nối tới Google API...", text_color="#F57C00")
+            btn_test.configure(state="disabled")
+            def _bg():
+                ok, msg = GAPI.test_connection(cur, fallback_gemini_keys=fallback_k)
+                def _ui():
+                    try:
+                        lbl_test.configure(text=msg, text_color=(GR if ok else RD))
+                        btn_test.configure(state="normal")
+                    except Exception:
+                        pass
+                self._safe_after(0, _ui)
+            threading.Thread(target=_bg, daemon=True).start()
+
+        def _do_save():
+            cur = _collect_cfg()
+            self.google_api_cfg = cur
+            self.settings["google_api"] = cur
+            try:
+                save_settings(self.settings)
+            except Exception:
+                pass
+            self._refresh_google_api_labels()
+            lbl_test.configure(text="✅ Đã lưu cài đặt Google API vào settings.json!", text_color=GR)
+
+        # --- Footer buttons ---
+        foot = ctk.CTkFrame(dlg, fg_color="transparent")
+        foot.pack(fill="x", padx=16, pady=(4, 12))
+        btn_test = ctk.CTkButton(foot, text="🧪 Test kết nối", command=_do_test,
+                                 fg_color="#5C6BC0", hover_color="#3949AB", height=36, width=130, font=("", 12, "bold"))
+        btn_test.pack(side="left")
+        ctk.CTkButton(foot, text="Đóng", command=dlg.destroy,
+                      fg_color="#78909C", hover_color="#546E7A", height=36, width=90, font=("", 12)).pack(side="right", padx=(6, 0))
+        ctk.CTkButton(foot, text="💾 Lưu cài đặt", command=_do_save,
+                      fg_color=GR, hover_color="#00695C", height=36, width=130, font=("", 12, "bold")).pack(side="right")
+
     def _on_sv_gen_mode_change(self, mode):
-        """Callback khi user đổi chế độ tab Server-Video giữa API (REST/bearer) và
-        Extension (batchexecute qua trình duyệt thật). 2 chế độ loại trừ nhau về
-        nguồn reCAPTCHA — Extension tự mint token ngay trong trang, không cần
-        Token Farm — nên gray-out card reCAPTCHA Mode khi đang ở Extension."""
-        if mode == "Extension":
+        """Callback khi user đổi chế độ tab Server-Video giữa API (REST/bearer),
+        Extension (batchexecute qua trình duyệt thật) và Google API (Vertex AI / Gemini API chính thức)."""
+        if mode == "Google API":
+            summary = GAPI.config_summary(self._get_google_api_cfg()) if GAPI else "Google API"
+            clr = "#1565C0" if not summary.startswith("⚠️") else "#E65100"
+            self._sv_gen_mode_lbl.configure(text=summary, text_color=clr)
+            try:
+                self._rc_seg.configure(state="disabled")
+            except Exception:
+                pass
+        elif mode == "Extension":
             self._sv_gen_mode_lbl.configure(
                 text="🧩 Mở 1 trình duyệt thật/tài khoản, tự mint reCAPTCHA trong trang (không cần bearer/Token Farm)",
                 text_color="#00897B")
@@ -1810,9 +2229,13 @@ class App(ctk.CTk):
                 pass
 
     def _on_q_gen_mode_change(self, mode):
-        """Callback khi user đổi chế độ tab Hàng đợi giữa API và Extension."""
+        """Callback khi user đổi chế độ tab Hàng đợi giữa API, Extension và Google API."""
         if hasattr(self, "_q_gen_mode_lbl"):
-            if mode == "Extension":
+            if mode == "Google API":
+                summary = GAPI.config_summary(self._get_google_api_cfg()) if GAPI else "Google API"
+                clr = "#1565C0" if not summary.startswith("⚠️") else "#E65100"
+                self._q_gen_mode_lbl.configure(text=summary, text_color=clr)
+            elif mode == "Extension":
                 self._q_gen_mode_lbl.configure(
                     text="🧩 Mở 1 trình duyệt thật/tài khoản, tự mint reCAPTCHA trong trang (không cần bearer/Token Farm)",
                     text_color="#00897B")
@@ -1822,9 +2245,13 @@ class App(ctk.CTk):
                     text_color=T2)
 
     def _on_sp_gen_mode_change(self, mode):
-        """Callback khi user đổi chế độ tab Shopee giữa API và Extension."""
+        """Callback khi user đổi chế độ tab Shopee giữa API, Extension và Google API."""
         if hasattr(self, "_sp_gen_mode_lbl"):
-            if mode == "Extension":
+            if mode == "Google API":
+                summary = GAPI.config_summary(self._get_google_api_cfg()) if GAPI else "Google API"
+                clr = "#1565C0" if not summary.startswith("⚠️") else "#E65100"
+                self._sp_gen_mode_lbl.configure(text=summary, text_color=clr)
+            elif mode == "Extension":
                 self._sp_gen_mode_lbl.configure(
                     text="🧩 Mở 1 trình duyệt thật/tài khoản, tự mint reCAPTCHA trong trang (không cần bearer/Token Farm)",
                     text_color="#00897B")
@@ -3185,14 +3612,17 @@ class App(ctk.CTk):
         self.pool_eta_lbl.pack(fill="x", padx=16, pady=(2, 2))
         self.pool_rows_frame = ctk.CTkFrame(poolcard, fg_color="transparent"); self.pool_rows_frame.pack(fill="x", padx=14, pady=(2, 12))
         self._pool_rows = {}          # email -> {nhãn giá trị}
-        # --- THANH CHẾ ĐỘ CHẠY (API / Extension) ---
+        # --- THANH CHẾ ĐỘ CHẠY (API / Extension / Google API) ---
         bar_mode = ctk.CTkFrame(f, fg_color=CARD, corner_radius=8); bar_mode.pack(fill="x", pady=(6, 2))
         ctk.CTkLabel(bar_mode, text="Chế độ:", font=("", 12, "bold"), text_color=T1).pack(side="left", padx=(10, 4), pady=6)
         self._q_gen_mode = ctk.StringVar(value=self.settings.get("q_gen_mode", "API"))
-        self._q_gen_mode_seg = ctk.CTkSegmentedButton(bar_mode, values=["API", "Extension"],
+        self._q_gen_mode_seg = ctk.CTkSegmentedButton(bar_mode, values=["API", "Extension", "Google API"],
                                                       variable=self._q_gen_mode, font=("", 11),
                                                       command=self._on_q_gen_mode_change)
-        self._q_gen_mode_seg.pack(side="left", padx=(2, 10))
+        self._q_gen_mode_seg.pack(side="left", padx=(2, 6))
+        ctk.CTkButton(bar_mode, text="⚙ Cài đặt Google API", width=136, height=26,
+                      fg_color="#1565C0", hover_color="#0D47A1", font=("", 11),
+                      command=self._open_google_api_dialog).pack(side="left", padx=(0, 8))
         self._q_gen_mode_lbl = ctk.CTkLabel(bar_mode, text="", font=("", 10), text_color=T2)
         self._q_gen_mode_lbl.pack(side="left")
         self._on_q_gen_mode_change(self._q_gen_mode.get())
@@ -3452,11 +3882,27 @@ class App(ctk.CTk):
         self.after(0, self._sp_update_pool)
         self.after(0, self._sv_update_pool)
 
+    def _live_states_for(self, st):
+        """Các AccountState THẬT (đang được worker dùng) của cùng tài khoản với `st`. Nút trên dòng
+        bảng pool gắn cứng vào bản AccountState tạo lúc bảng được dựng (trước khi bấm Bắt Đầu); khi
+        chạy, worker dùng bản MỚI khác hẳn → bấm nút chỉ đổi bản cũ, bảng đọc lại từ bản thật (chưa
+        đổi) rồi tự bật công tắc lại (đã gặp thực tế: tắt AIMD/đổi luồng Upload không có tác dụng).
+        Trả danh sách gồm `st` + mọi bản sống cùng email ở các tab đang chạy."""
+        out = [st]
+        for attr in ("_sv_pool_states", "_sp_pool_states", "_pool_states"):
+            for s in (getattr(self, attr, None) or []):
+                if s is not st and getattr(s, "email", None) == st.email and s not in out:
+                    out.append(s)
+        return out
+
     def _on_acc_upload_threads_change(self, st, val):
         """Thay đổi số luồng upload của riêng tài khoản này — có hiệu lực ngay lập tức trong thời gian thực."""
+        if getattr(st, "is_google_api", False):
+            return
         try:
             num = max(1, min(10, int(val)))
-            st.set_upload_threads(num)
+            for _s in self._live_states_for(st):
+                _s.set_upload_threads(num)
             for a in self.accounts:
                 if (a.get("email") or a.get("id")) == st.email:
                     a["upload_threads"] = num
@@ -3474,14 +3920,19 @@ class App(ctk.CTk):
         """Bật/tắt AIMD RIÊNG cho 1 tài khoản — ghi đè công tắc AIMD chung của cả Pool. Tắt để giữ
         cố định số luồng cài tay (không tự tăng/giảm theo tốc độ học được), bật lại để quay về theo
         đúng công tắc chung."""
-        st.use_aimd = enabled
+        if getattr(st, "is_google_api", False):
+            return
+        _all = self._live_states_for(st)
+        for _s in _all:
+            _s.use_aimd = enabled
         for a in self.accounts:
             if (a.get("email") or a.get("id")) == st.email:
                 a["use_aimd"] = enabled
                 break
         save_accs(self.accounts)
-        with st._gate:
-            st._gate.notify_all()
+        for _s in _all:
+            with _s._gate:
+                _s._gate.notify_all()
         # Mở/khoá dropdown Upload NGAY khi bấm — đồng bộ định kỳ ở _sv_update_pool chỉ chạy khi
         # aimd_var lệch với st.use_aimd, mà 2 giá trị này đã khớp nhau ngay từ đây nên nhánh đó
         # không bao giờ chạy tới, để dropdown bị kẹt ở trạng thái cũ (đã gặp thực tế).
@@ -3521,7 +3972,10 @@ class App(ctk.CTk):
             is_running = getattr(self, "_running", False)
             states = getattr(self, "_pool_states", None)
             if not is_running or not states:
-                states = [AccountState(a) for a in self.accounts if a.get("enabled", True) and a.get("role", "main") == "main"]
+                if getattr(self, "_q_gen_mode", None) and self._q_gen_mode.get() == "Google API" and GAPI is not None:
+                    states = [self._make_google_api_state(self._get_google_api_cfg())]
+                else:
+                    states = [AccountState(a) for a in self.accounts if a.get("enabled", True) and a.get("role", "main") == "main"]
             total = len(states)
             resting = sum(1 for s in states if s.rest_remaining() > 0)
             running = total - resting
@@ -3577,7 +4031,11 @@ class App(ctk.CTk):
                 cur_up = str(getattr(s, "upload_threads", 1))
                 if r.get("u") and r["u"].get() != cur_up:
                     r["u"].set(cur_up)
-                if getattr(self, "_q_gen_mode", None) and self._q_gen_mode.get() == "Extension":
+                if getattr(s, "is_google_api", False) or (getattr(self, "_q_gen_mode", None) and self._q_gen_mode.get() == "Google API"):
+                    _g_cfg = self._get_google_api_cfg()
+                    _g_txt = "☁️ Vertex AI (Pay-as-you-go)" if _g_cfg.get("provider") == "vertex" else "✨ Gemini API (Pay-as-you-go)"
+                    _set(r["p"], f"m_{e}_p", text=_g_txt, text_color="#1565C0")
+                elif getattr(self, "_q_gen_mode", None) and self._q_gen_mode.get() == "Extension":
                     try:
                         import flow_bridge as _FB
                         _connected = _FB.is_account_connected(e)
@@ -4137,8 +4595,21 @@ class App(ctk.CTk):
 
     def _start(self):
         if self._running: return
-        enabled_accs = [a for a in self.accounts if a.get("enabled", True) and a.get("role") != "donor"]
-        if not enabled_accs: messagebox.showwarning("Thiếu tài khoản", "Vào tab Tài khoản, tích chọn ít nhất 1 tài khoản."); return
+        _sel_q_mode = self._q_gen_mode.get() if hasattr(self, "_q_gen_mode") else "API"
+        if _sel_q_mode == "Google API":
+            if GAPI is None:
+                messagebox.showerror("Thiếu module", "Không tải được module engine_google_api.py."); return
+            _gcfg = self._get_google_api_cfg()
+            _ok_g, _err_g = GAPI.validate_config(_gcfg)
+            if not _ok_g:
+                messagebox.showwarning("Thiếu cấu hình Google API", _err_g)
+                self._open_google_api_dialog()
+                return
+            self._cached_gapi_cfg = _gcfg
+            enabled_accs = []
+        else:
+            enabled_accs = [a for a in self.accounts if a.get("enabled", True) and a.get("role") != "donor"]
+            if not enabled_accs: messagebox.showwarning("Thiếu tài khoản", "Vào tab Tài khoản, tích chọn ít nhất 1 tài khoản."); return
         # Nếu có dòng đang được check → chỉ chạy các dòng đã check
         checked_indices = [i for i, v in enumerate(self.check_vars) if v.get()]
         if checked_indices:
@@ -4175,11 +4646,14 @@ class App(ctk.CTk):
 
     def _run(self, accs_placeholder, todo, wpa):
         gen_mode = getattr(self, "_cached_q_gen_mode", "API")
-        if gen_mode == "Extension":
+        gapi_cfg = getattr(self, "_cached_gapi_cfg", {}) if gen_mode == "Google API" else {}
+        if gen_mode == "Google API":
+            accs = []
+        elif gen_mode == "Extension":
             accs = [a for a in self.accounts if a.get("enabled", True) and a.get("role") != "donor"]
         else:
             accs = [a for a in self.accounts if a.get("cookie") and a.get("enabled", True) and a.get("role") != "donor"]
-        if not accs:
+        if gen_mode != "Google API" and not accs:
             self._log("❌ Chưa chọn tài khoản nào (Vui lòng bật 'Dùng' trong tab Tài khoản).")
             self._running = False
             return
@@ -4187,84 +4661,92 @@ class App(ctk.CTk):
         Account throttle -> nghỉ (cooldown), account khác gánh; job requeue. Submit KHÔNG khóa/không sleep —
         poll inline tự giãn nhịp (worker bận ~60-90s/video), tận dụng render server-side song song."""
         try:
-            # ---- Khởi động Token Farm nếu user chọn mode API, hoặc Extension Pool ----
-            if gen_mode == "Extension":
-                self._start_extension_pool(accs)
+            if gen_mode == "Google API":
+                GAPI.reset_runtime_state()
+                states = [self._make_google_api_state(gapi_cfg)]
+                self._donor_states = []
+                self._pool_states = states
+                self._log(f"☁️ Chế độ Google API chính thức: {GAPI.config_summary(gapi_cfg)}")
+                wpa = states[0].max_busy
             else:
-                self._start_recaptcha_farm()
+                # ---- Khởi động Token Farm nếu user chọn mode API, hoặc Extension Pool ----
+                if gen_mode == "Extension":
+                    self._start_extension_pool(accs)
+                else:
+                    self._start_recaptcha_farm()
 
-            # ---- Chuẩn bị auth từng tài khoản (refresh bearer từ cookie, không mở trình duyệt) ----
-            # Cập nhật proxy pool từ cache (đã đọc trên main thread)
-            # Auto HomeProxy: tải proxy tự động nếu bật
-            # Cloudflare WARP (1.1.1.1) — ưu tiên cao nhất, dùng riêng WARP
-            if self._warp_enabled.get():
-                warp_port = int(self._warp_port.get().strip() or 40000)
-                warp_str = f"socks5://127.0.0.1:{warp_port}"
-                n_accs = len(accs)
-                warp_lines = [f"{warp_str}#{i}" for i in range(n_accs)]
-                self.proxy_pool.load(warp_lines)
-                self._log(f"🌐 WARP 1.1.1.1 → tất cả {n_accs} TK dùng socks5://127.0.0.1:{warp_port}")
-            elif self._auto_homeproxy.get() and self._homeproxy_token.get().strip():
-                self._fetch_homeproxy()
-            else:
-                try:
-                    if self._cached_px_lines:
-                        self.proxy_pool.load(self._cached_px_lines)
-                except Exception:
-                    pass
-            self._log(f"🔑 Chuẩn bị {len(accs)} tài khoản chính...")
-            states = []
-            for a in accs:
-                st = AccountState(a, submit_max=self._user_submit_max)
-                # v1.0.6: Bảo vệ cooldown khi restart queue nếu tài khoản có lỗi '#'
-                err = a.get("error_message", "")
-                if err.startswith("#"):
-                    is_ext_active = False
-                    if gen_mode == "Extension":
-                        try:
-                            import flow_bridge as _FB
-                            if _FB.is_account_connected(st.email):
-                                is_ext_active = True
-                        except Exception:
-                            pass
-                    if not is_ext_active:
-                        st.rest(AUTH_REST, "permanent_error")
-                        self._log(f"  ⚠️ {st.email[:20]}: Lỗi vĩnh viễn ({err}) → giữ nguyên cooldown")
-                st.upload_threads = UPLOAD_MIN_THREADS  # Khi chạy tool thì số luồng upload bắt đầu là 1
-                # Gán proxy từ pool (nếu có)
-                if self.proxy_pool.has_proxies():
-                    px = self.proxy_pool.assign(st.email)
-                    if px:
-                        st.proxy = self.proxy_pool.get_dict(st.email)
-                states.append(st)
-                px_info = st.proxy.get('https', 'Không proxy') if st.proxy else 'Không proxy'
-                self._log(f"  ✅ {st.email[:20]} sẵn sàng | Proxy: {px_info}")
-            if not states:
-                self._log("❌ Không tài khoản dùng được."); return
-            self._pool_states = states   # cho panel trạng thái pool đọc (live)
-            self.after(0, self._update_proxy_stats)
-
-            # ── Donor pool: TK rác chỉ dùng bypass upload 429 (role="donor", KHÔNG tích chọn) ──
-            self._donor_states = []
-            if self._cached_use_laundering:
-                donor_accs = [a for a in self.accounts
-                              if a.get("role") == "donor" and a.get("cookie") and a.get("status") == "ok"]
-                for da in donor_accs:
-                    ds = AccountState(da)
+                # ---- Chuẩn bị auth từng tài khoản (refresh bearer từ cookie, không mở trình duyệt) ----
+                # Cập nhật proxy pool từ cache (đã đọc trên main thread)
+                # Auto HomeProxy: tải proxy tự động nếu bật
+                # Cloudflare WARP (1.1.1.1) — ưu tiên cao nhất, dùng riêng WARP
+                if self._warp_enabled.get():
+                    warp_port = int(self._warp_port.get().strip() or 40000)
+                    warp_str = f"socks5://127.0.0.1:{warp_port}"
+                    n_accs = len(accs)
+                    warp_lines = [f"{warp_str}#{i}" for i in range(n_accs)]
+                    self.proxy_pool.load(warp_lines)
+                    self._log(f"🌐 WARP 1.1.1.1 → tất cả {n_accs} TK dùng socks5://127.0.0.1:{warp_port}")
+                elif self._auto_homeproxy.get() and self._homeproxy_token.get().strip():
+                    self._fetch_homeproxy()
+                else:
+                    try:
+                        if self._cached_px_lines:
+                            self.proxy_pool.load(self._cached_px_lines)
+                    except Exception:
+                        pass
+                self._log(f"🔑 Chuẩn bị {len(accs)} tài khoản chính...")
+                states = []
+                for a in accs:
+                    st = AccountState(a, submit_max=self._user_submit_max)
+                    # v1.0.6: Bảo vệ cooldown khi restart queue nếu tài khoản có lỗi '#'
+                    err = a.get("error_message", "")
+                    if err.startswith("#"):
+                        is_ext_active = False
+                        if gen_mode == "Extension":
+                            try:
+                                import flow_bridge as _FB
+                                if _FB.is_account_connected(st.email):
+                                    is_ext_active = True
+                            except Exception:
+                                pass
+                        if not is_ext_active:
+                            st.rest(AUTH_REST, "permanent_error")
+                            self._log(f"  ⚠️ {st.email[:20]}: Lỗi vĩnh viễn ({err}) → giữ nguyên cooldown")
+                    st.upload_threads = UPLOAD_MIN_THREADS  # Khi chạy tool thì số luồng upload bắt đầu là 1
+                    # Gán proxy từ pool (nếu có)
                     if self.proxy_pool.has_proxies():
-                        px = self.proxy_pool.assign(ds.email)
+                        px = self.proxy_pool.assign(st.email)
                         if px:
-                            ds.proxy = self.proxy_pool.get_dict(ds.email)
-                    # Reset project cho donor
-                    new_proj = E.reset_project(ds.cookie, proxy=ds.proxy)
-                    if new_proj:
-                        ds.project = new_proj
-                        self._log(f"  🗑️→📁 Donor {ds.email[:20]}: reset project → {new_proj[:12]}...")
-                    if ds.ensure_auth(force=True):
-                        self._donor_states.append(ds)
-                        self._log(f"  🎁 Donor: {ds.email[:20]} sẵn sàng (project {str(ds.project)[:8]})")
-                if self._donor_states:
-                    self._log(f"🛡️ {len(self._donor_states)} donor bypass 429 sẵn sàng")
+                            st.proxy = self.proxy_pool.get_dict(st.email)
+                    states.append(st)
+                    px_info = st.proxy.get('https', 'Không proxy') if st.proxy else 'Không proxy'
+                    self._log(f"  ✅ {st.email[:20]} sẵn sàng | Proxy: {px_info}")
+                if not states:
+                    self._log("❌ Không tài khoản dùng được."); return
+                self._pool_states = states   # cho panel trạng thái pool đọc (live)
+                self.after(0, self._update_proxy_stats)
+
+                # ── Donor pool: TK rác chỉ dùng bypass upload 429 (role="donor", KHÔNG tích chọn) ──
+                self._donor_states = []
+                if self._cached_use_laundering:
+                    donor_accs = [a for a in self.accounts
+                                  if a.get("role") == "donor" and a.get("cookie") and a.get("status") == "ok"]
+                    for da in donor_accs:
+                        ds = AccountState(da)
+                        if self.proxy_pool.has_proxies():
+                            px = self.proxy_pool.assign(ds.email)
+                            if px:
+                                ds.proxy = self.proxy_pool.get_dict(ds.email)
+                        # Reset project cho donor
+                        new_proj = E.reset_project(ds.cookie, proxy=ds.proxy)
+                        if new_proj:
+                            ds.project = new_proj
+                            self._log(f"  🗑️→📁 Donor {ds.email[:20]}: reset project → {new_proj[:12]}...")
+                        if ds.ensure_auth(force=True):
+                            self._donor_states.append(ds)
+                            self._log(f"  🎁 Donor: {ds.email[:20]} sẵn sàng (project {str(ds.project)[:8]})")
+                    if self._donor_states:
+                        self._log(f"🛡️ {len(self._donor_states)} donor bypass 429 sẵn sàng")
 
             total = len(states) * wpa
             self._log(f"🚀 {len(states)} tài khoản × {wpa} luồng = {total} luồng. Bắt đầu {len(todo)} job.")
@@ -4298,6 +4780,60 @@ class App(ctk.CTk):
 
             def process(st, job):
                 """Trả 'success' | 'retry_soft' (đổi account) | ('fail', reason)."""
+                if gen_mode == "Google API":
+                    ref_path = None
+                    if job["type"] == "i2v" and job.get("ref"):
+                        if not os.path.exists(job["ref"]):
+                            return ("fail", "noimg")
+                        ref_path = job["ref"]
+                    seed = (abs(hash(job["prompt"])) % 900000) + 1
+                    g_status, g_detail = GAPI.generate_video_file(
+                        gapi_cfg,
+                        job["prompt"],
+                        job["out"],
+                        image_path=ref_path,
+                        aspect=job["aspect"],
+                        seed=seed,
+                        fallback_gemini_keys=self._gemini_active,
+                        stop_check=lambda: self._stop,
+                        log_fn=self._log,
+                    )
+                    if g_status == "ok" and os.path.exists(job["out"]):
+                        sz = os.path.getsize(job["out"])
+                        if self._cached_remove_veo_wm:
+                            try:
+                                import watermark_remover
+                                _jmodel = GAPI.active_model(gapi_cfg)
+                                ok_wm, msg_wm = watermark_remover.remove_watermark_video(job["out"], mode="crop", model=_jmodel, log_fn=self._log)
+                                if ok_wm: self._log(f"  🧹 {msg_wm}")
+                            except Exception as ex:
+                                self._log(f"  ⚠️ Lỗi xóa logo Veo: {ex}")
+                        self._log(f"  ✅ {os.path.basename(job['out'])} ({sz//1024}KB) [{st.email[:20]}]")
+                        self._on_download_result(True)
+                        return "success"
+                    if g_status == "vi phạm cs":
+                        if self._gemini_active and job.get("_rewrites", 0) < MAX_REWRITES:
+                            new_p = self._rewrite_prompt(job["prompt"])
+                            if new_p and new_p.strip() != job["prompt"].strip():
+                                job["_rewrites"] = job.get("_rewrites", 0) + 1
+                                self._log(f"  ✏️ Viết lại prompt vi phạm (lần {job['_rewrites']}) -> thử lại...")
+                                job["prompt"] = new_p
+                                return "retry_soft"
+                        self._log(f"  ⚠️ Vi phạm chính sách Google API: {g_detail[:120]}")
+                        return ("fail", "policy")
+                    if g_status == "throttle":
+                        st.rest(20, "throttle")
+                        self._log(f"  ⏳ Google API 429/Quota — tạm nghỉ 20s: {g_detail[:120]}")
+                        return "retry_soft"
+                    if g_status in ("auth", "model_error"):
+                        self._log(f"  🛑 Lỗi cấu hình Google API ({g_status}): {g_detail[:220]} → DỪNG HÀNG ĐỢI!")
+                        self._stop = True
+                        return ("fail", g_detail[:120])
+                    if g_status == "stopped":
+                        return "retry_soft"
+                    self._log(f"  ⚠️ Google API thử lại: {g_detail[:120]}")
+                    return "retry_soft"
+
                 _auth_ok = st.ensure_auth_ext() if gen_mode == "Extension" else st.ensure_auth()
                 if not _auth_ok:
                     st.rest(AUTH_REST, "auth"); return "retry_soft"
@@ -4994,7 +5530,7 @@ class App(ctk.CTk):
         self._sp_scene.pack(side="left", padx=(4, 12))
         self._sp_scene.set(self.settings.get("shopee_scene", "🎲 Random"))
 
-        dur_opts = ["8s"] + (SV.DURATION_OPTIONS if SV else ["16s", "24s"])
+        dur_opts = ["8s", "10s"] + (SV.DURATION_OPTIONS if SV else ["16s", "24s"])
         ctk.CTkLabel(row1, text="Độ dài:", font=("", 12)).pack(side="left")
         self._sp_duration = ctk.CTkOptionMenu(row1, values=dur_opts, width=80,
                                                command=lambda v: self._sp_on_duration_change())
@@ -5010,10 +5546,13 @@ class App(ctk.CTk):
         # Row 1b: Model
         row1b_sp = ctk.CTkFrame(cfg, fg_color="transparent"); row1b_sp.pack(fill="x", padx=12, pady=4)
         ctk.CTkLabel(row1b_sp, text="🤖 Model:", font=("", 12)).pack(side="left")
-        self._sp_model = ctk.CTkOptionMenu(row1b_sp, values=list(E.VID_MODELS.keys()), width=220,
+        _saved_sp_model = self.settings.get("shopee_model", "Veo 3.1 (miễn phí)")
+        if _saved_sp_model not in E.VID_MODELS:
+            _saved_sp_model = "Omni 1.1 Flash (Credit, 8s)" if "8s" in _saved_sp_model and "Omni" in _saved_sp_model else ("Omni 1.1 Flash (Credit, 10s)" if "10s" in _saved_sp_model and "Omni" in _saved_sp_model else "Veo 3.1 (miễn phí)")
+        self._sp_model = ctk.CTkOptionMenu(row1b_sp, values=list(E.VID_MODELS.keys()), width=240,
                                             command=lambda v: self._sp_on_model_change())
         self._sp_model.pack(side="left", padx=(4, 12))
-        self._sp_model.set(self.settings.get("shopee_model", "Veo 3.1 (miễn phí)"))
+        self._sp_model.set(_saved_sp_model)
 
         self._sp_remove_wm = ctk.BooleanVar(value=self.settings.get("shopee_remove_wm", True))
         ctk.CTkCheckBox(row1b_sp, text="🧹 Xóa logo", variable=self._sp_remove_wm,
@@ -5023,14 +5562,17 @@ class App(ctk.CTk):
         ctk.CTkCheckBox(row1b_sp, text="⏭ Bỏ qua SP đã có ảnh", variable=self._sp_skip_img,
                         font=("", 11), checkbox_width=18, checkbox_height=18).pack(side="left", padx=(12, 0))
 
-        # Row 1c: Chế độ tạo video (API / Extension)
+        # Row 1c: Chế độ tạo video (API / Extension / Google API)
         row_mode_sp = ctk.CTkFrame(cfg, fg_color="transparent"); row_mode_sp.pack(fill="x", padx=12, pady=4)
         ctk.CTkLabel(row_mode_sp, text="Chế độ:", font=("", 12)).pack(side="left", padx=(0, 2))
         self._sp_gen_mode = ctk.StringVar(value=self.settings.get("sp_gen_mode", "API"))
-        self._sp_gen_mode_seg = ctk.CTkSegmentedButton(row_mode_sp, values=["API", "Extension"],
+        self._sp_gen_mode_seg = ctk.CTkSegmentedButton(row_mode_sp, values=["API", "Extension", "Google API"],
                                                        variable=self._sp_gen_mode, font=("", 11),
                                                        command=self._on_sp_gen_mode_change)
-        self._sp_gen_mode_seg.pack(side="left", padx=(2, 10))
+        self._sp_gen_mode_seg.pack(side="left", padx=(2, 6))
+        ctk.CTkButton(row_mode_sp, text="⚙ Cài đặt Google API", width=136, height=26,
+                      fg_color="#1565C0", hover_color="#0D47A1", font=("", 11),
+                      command=self._open_google_api_dialog).pack(side="left", padx=(0, 8))
         self._sp_gen_mode_lbl = ctk.CTkLabel(row_mode_sp, text="", font=("", 10), text_color=T2)
         self._sp_gen_mode_lbl.pack(side="left")
         self._on_sp_gen_mode_change(self._sp_gen_mode.get())
@@ -5580,7 +6122,7 @@ class App(ctk.CTk):
     def _sp_on_model_change(self):
         """Shopee: Khi đổi Model → Omni Flash khóa Duration, Veo mở khóa."""
         model_name = self._sp_model.get()
-        if "Omni Flash" in model_name:
+        if "Omni" in model_name:
             for d in ("4s", "6s", "8s", "10s"):
                 if d in model_name:
                     self._sp_duration.set(d)
@@ -5598,9 +6140,9 @@ class App(ctk.CTk):
         self._sp_on_duration_change()
 
     def _sp_on_duration_change(self):
-        """Khi đổi Độ dài: 8s → khóa AI Prompt thành 'TVC Template'; 16s/24s → mở lại."""
+        """Khi đổi Độ dài: 8s/10s → khóa AI Prompt thành 'TVC Template'; 16s/24s → mở lại."""
         dur = self._sp_duration.get()
-        if dur == "8s":
+        if dur in ("8s", "10s", "4s", "6s"):
             # Lưu giá trị AI hiện tại trước khi khóa
             current = self._sp_ai_prompt.get()
             if current not in ("📺 TVC Template",):
@@ -5622,7 +6164,7 @@ class App(ctk.CTk):
             # Khôi phục giá trị AI đã lưu
             if hasattr(self, '_sp_ai_saved_value') and self._sp_ai_saved_value:
                 self._sp_ai_prompt.set(self._sp_ai_saved_value)
-            if hasattr(self, '_sp_chk_ghep_anh') and "Omni Flash" not in self._sp_model.get():
+            if hasattr(self, '_sp_chk_ghep_anh') and "Omni" not in self._sp_model.get():
                 self._sp_ghep_anh.set(False)
                 self._sp_chk_ghep_anh.configure(state="disabled")
 
@@ -5789,7 +6331,10 @@ class App(ctk.CTk):
             is_running = getattr(self, "_shopee_running", False)
             states = getattr(self, "_sp_pool_states", None)
             if not is_running or not states:
-                states = [AccountState(a) for a in self.accounts if a.get("enabled", True) and a.get("role", "main") == "main"]
+                if getattr(self, "_sp_gen_mode", None) and self._sp_gen_mode.get() == "Google API" and GAPI is not None:
+                    states = [self._make_google_api_state(self._get_google_api_cfg())]
+                else:
+                    states = [AccountState(a) for a in self.accounts if a.get("enabled", True) and a.get("role", "main") == "main"]
             total = len(states)
             resting = sum(1 for s in states if s.rest_remaining() > 0)
             running = total - resting
@@ -5842,7 +6387,11 @@ class App(ctk.CTk):
                 cur_up = str(getattr(s, "upload_threads", 1))
                 if r.get("u") and r["u"].get() != cur_up:
                     r["u"].set(cur_up)
-                if getattr(self, "_sp_gen_mode", None) and self._sp_gen_mode.get() == "Extension":
+                if getattr(s, "is_google_api", False) or (getattr(self, "_sp_gen_mode", None) and self._sp_gen_mode.get() == "Google API"):
+                    _g_cfg = self._get_google_api_cfg()
+                    _g_txt = "☁️ Vertex AI (Pay-as-you-go)" if _g_cfg.get("provider") == "vertex" else "✨ Gemini API (Pay-as-you-go)"
+                    _set(r["p"], f"sp_{e}_p", text=_g_txt, text_color="#1565C0")
+                elif getattr(self, "_sp_gen_mode", None) and self._sp_gen_mode.get() == "Extension":
                     try:
                         import flow_bridge as _FB
                         is_conn = _FB.is_account_connected(s.email)
@@ -5967,9 +6516,22 @@ class App(ctk.CTk):
             if not p["img"]:
                 messagebox.showwarning("Thiếu ảnh SP", f"Sản phẩm '{p['name']}' chưa có ảnh."); return
 
-        enabled_accs = [a for a in self.accounts if a.get("enabled", True) and a.get("role") != "donor"]
-        if not enabled_accs:
-            messagebox.showerror("Lỗi", "Không có tài khoản nào được chọn.\nHãy tích chọn ở tab Tài khoản."); return
+        _sp_pre_mode = self._sp_gen_mode.get() if hasattr(self, "_sp_gen_mode") else "API"
+        _sp_gapi_cfg = {}
+        if _sp_pre_mode == "Google API":
+            if GAPI is None:
+                messagebox.showerror("Thiếu module", "Không tải được module engine_google_api.py."); return
+            _sp_gapi_cfg = self._get_google_api_cfg()
+            _ok_g, _err_g = GAPI.validate_config(_sp_gapi_cfg)
+            if not _ok_g:
+                messagebox.showwarning("Thiếu cấu hình Google API", _err_g)
+                self._open_google_api_dialog()
+                return
+            enabled_accs = []
+        else:
+            enabled_accs = [a for a in self.accounts if a.get("enabled", True) and a.get("role") != "donor"]
+            if not enabled_accs:
+                messagebox.showerror("Lỗi", "Không có tài khoản nào được chọn.\nHãy tích chọn ở tab Tài khoản."); return
 
         self._shopee_running = True
         self._shopee_stop_flag = False
@@ -5988,7 +6550,7 @@ class App(ctk.CTk):
         duration_sec = SV.parse_duration(self._sp_duration.get())
         lang_val = self._sp_lang.get()
         lang_code = "vi" if "Việt" in lang_val else ("id" if "Indonesia" in lang_val else ("my" if "Malaysia" in lang_val else ("ph" if "Philippines" in lang_val else "en")))
-        sp_model_key = E.VID_MODELS.get(self._sp_model.get(), "veo_3_1_t2v_lite_low_priority")
+        sp_model_key = E.get_model_key(self._sp_model.get())
         remove_wm = self._sp_remove_wm.get()
         skip_img = self._sp_skip_img.get()
         del_img = self._sp_del_img.get()
@@ -6025,11 +6587,13 @@ class App(ctk.CTk):
         E.VOICE_DESC = manual_voice if manual_voice else E.get_voice_for_lang(lang_code)
         
         def work():
-            if _sp_cached_gen_mode == "Extension":
+            if _sp_cached_gen_mode == "Google API":
+                accs = []
+            elif _sp_cached_gen_mode == "Extension":
                 accs = [a for a in self.accounts if a.get("enabled", True) and a.get("role") != "donor"]
             else:
                 accs = [a for a in self.accounts if a.get("enabled", True) and a.get("cookie") and a.get("role") != "donor"]
-            if not accs:
+            if _sp_cached_gen_mode != "Google API" and not accs:
                 self._sp_log_msg("❌ Chưa chọn tài khoản nào (Vui lòng bật 'Dùng' trong tab Tài khoản).")
                 self.after(0, lambda: self._sp_btn_start.configure(state="normal"))
                 self.after(0, lambda: self._sp_btn_stop.configure(state="disabled"))
@@ -6044,61 +6608,67 @@ class App(ctk.CTk):
             os.makedirs(temp_dir, exist_ok=True)
             os.makedirs(out_dir, exist_ok=True)
 
-            # ── Khởi động Token Farm nếu user chọn mode API, hoặc Extension Pool ──
-            if _sp_cached_gen_mode == "Extension":
-                self._start_extension_pool(accs)
+            if _sp_cached_gen_mode == "Google API":
+                GAPI.reset_runtime_state()
+                self._donor_states = []
+                states = [self._make_google_api_state(_sp_gapi_cfg)]
+                self._sp_log_msg(f"☁️ Chế độ Google API chính thức: {GAPI.config_summary(_sp_gapi_cfg)}")
             else:
-                self._start_recaptcha_farm()
+                # ── Khởi động Token Farm nếu user chọn mode API, hoặc Extension Pool ──
+                if _sp_cached_gen_mode == "Extension":
+                    self._start_extension_pool(accs)
+                else:
+                    self._start_recaptcha_farm()
 
-            # ── Cập nhật proxy pool từ cache (đã đọc trên main thread) ──
-            try:
-                if _sp_cached_px_lines:
-                    self.proxy_pool.load(_sp_cached_px_lines)
-            except Exception:
-                pass
+                # ── Cập nhật proxy pool từ cache (đã đọc trên main thread) ──
+                try:
+                    if _sp_cached_px_lines:
+                        self.proxy_pool.load(_sp_cached_px_lines)
+                except Exception:
+                    pass
 
-            # ── Auth tài khoản (giống main tab) ──
-            # 1. Khởi tạo Donor pool (Tự động nạp nếu có tài khoản donor để dự phòng khi dính 429)
-            self._donor_states = []
-            donor_accs = [a for a in self.accounts if a.get("role") == "donor" and a.get("cookie")]
-            for da in donor_accs:
-                ds = AccountState(da)
-                if self.proxy_pool.has_proxies():
-                    self.proxy_pool.assign(ds.email)
-                ds.proxy = self.proxy_pool.get_dict(ds.email)
-                self._donor_states.append(ds)
-            if self._donor_states:
-                self._sp_log_msg(f"🛡️ {len(self._donor_states)} donor bypass 429 sẵn sàng")
+                # ── Auth tài khoản (giống main tab) ──
+                # 1. Khởi tạo Donor pool (Tự động nạp nếu có tài khoản donor để dự phòng khi dính 429)
+                self._donor_states = []
+                donor_accs = [a for a in self.accounts if a.get("role") == "donor" and a.get("cookie")]
+                for da in donor_accs:
+                    ds = AccountState(da)
+                    if self.proxy_pool.has_proxies():
+                        self.proxy_pool.assign(ds.email)
+                    ds.proxy = self.proxy_pool.get_dict(ds.email)
+                    self._donor_states.append(ds)
+                if self._donor_states:
+                    self._sp_log_msg(f"🛡️ {len(self._donor_states)} donor bypass 429 sẵn sàng")
 
-            # 2. Nạp trực tiếp tất cả tài khoản chính (Không check trước để tránh delay/treo)
-            self._sp_log_msg(f"🔑 Chuẩn bị {len(accs)} tài khoản chính...")
-            states = []
-            for a in accs:
-                st = AccountState(a, submit_max=_sp_cached_submit_max)
-                # v1.0.6: Bảo vệ cooldown khi restart queue nếu tài khoản có lỗi '#'
-                err = a.get("error_message", "")
-                if err.startswith("#"):
-                    is_ext_active = False
-                    if _sp_cached_gen_mode == "Extension":
-                        try:
-                            import flow_bridge as _FB
-                            if _FB.is_account_connected(st.email):
-                                is_ext_active = True
-                        except Exception:
-                            pass
-                    if not is_ext_active:
-                        st.rest(AUTH_REST, "permanent_error")
-                        self._sp_log_msg(f"  ⚠️ {st.email[:20]}: Lỗi vĩnh viễn ({err}) → giữ nguyên cooldown")
-                st.upload_threads = UPLOAD_MIN_THREADS  # Khi chạy tool thì số luồng upload bắt đầu là 1
-                if self.proxy_pool.has_proxies():
-                    px = self.proxy_pool.assign(st.email)
-                    if px:
-                        st.proxy = self.proxy_pool.get_dict(st.email)
-                states.append(st)
-                px_info = st.proxy.get('https', 'Không proxy') if st.proxy else 'Không proxy'
-                self._sp_log_msg(f"  ✅ {st.email[:20]} sẵn sàng | Proxy: {px_info}")
-            if not states:
-                self._sp_log_msg("❌ Không tài khoản dùng được."); return
+                # 2. Nạp trực tiếp tất cả tài khoản chính (Không check trước để tránh delay/treo)
+                self._sp_log_msg(f"🔑 Chuẩn bị {len(accs)} tài khoản chính...")
+                states = []
+                for a in accs:
+                    st = AccountState(a, submit_max=_sp_cached_submit_max)
+                    # v1.0.6: Bảo vệ cooldown khi restart queue nếu tài khoản có lỗi '#'
+                    err = a.get("error_message", "")
+                    if err.startswith("#"):
+                        is_ext_active = False
+                        if _sp_cached_gen_mode == "Extension":
+                            try:
+                                import flow_bridge as _FB
+                                if _FB.is_account_connected(st.email):
+                                    is_ext_active = True
+                            except Exception:
+                                pass
+                        if not is_ext_active:
+                            st.rest(AUTH_REST, "permanent_error")
+                            self._sp_log_msg(f"  ⚠️ {st.email[:20]}: Lỗi vĩnh viễn ({err}) → giữ nguyên cooldown")
+                    st.upload_threads = UPLOAD_MIN_THREADS  # Khi chạy tool thì số luồng upload bắt đầu là 1
+                    if self.proxy_pool.has_proxies():
+                        px = self.proxy_pool.assign(st.email)
+                        if px:
+                            st.proxy = self.proxy_pool.get_dict(st.email)
+                    states.append(st)
+                    px_info = st.proxy.get('https', 'Không proxy') if st.proxy else 'Không proxy'
+                    self._sp_log_msg(f"  ✅ {st.email[:20]} sẵn sàng | Proxy: {px_info}")
+                if not states:
+                    self._sp_log_msg("❌ Không tài khoản dùng được."); return
 
             self._sp_pool_states = states  # cho panel pool đọc live
             self.after(0, self._sp_update_pool)  # khởi chạy live update
@@ -6227,6 +6797,24 @@ class App(ctk.CTk):
                             return ("fail", f"Copy ảnh SP lỗi: {ex}")
                 elif os.path.isfile(composite_path) and os.path.getsize(composite_path) > 1000:
                     self._sp_log_msg(f"⚡ Phase 1: Dùng ảnh đã có")
+                elif _sp_cached_gen_mode == "Google API":
+                    self._sp_log_msg("🎨 Phase 1: Tạo ảnh ghép (Google Image API)...")
+                    img_prompt = SV.build_image_prompt(prod["name"], scene_en, lang=lang_code, review_style=_sp_cached_review_style)
+                    ok_ci, ci_res = GAPI.generate_composite_image(
+                        _sp_gapi_cfg, prod["img"], model_img, img_prompt, composite_path,
+                        aspect=aspect_key, fallback_gemini_keys=_sp_cached_gemini_keys,
+                    )
+                    if ok_ci:
+                        gen_ok = True
+                        self._sp_log_msg(f"  ✅ Ảnh hoàn thiện OK: {os.path.basename(composite_path)}")
+                    else:
+                        self._sp_log_msg(f"  ⚠️ Tạo ảnh ghép Google API lỗi ({ci_res[:90]}) → dùng trực tiếp ảnh SP")
+                        prod["_use_fallback_prompts"] = True
+                        try:
+                            import shutil
+                            shutil.copy2(prod["img"], composite_path)
+                        except Exception as ex:
+                            return ("fail", f"Copy ảnh SP lỗi: {ex}")
                 elif _sp_cached_gen_mode == "Extension":
                     self._sp_log_msg("🎨 Phase 1: Tạo ảnh hoàn thiện (Extension)...")
                     self._sp_log_msg(f"  👤 Người mẫu: {os.path.basename(model_img)}")
@@ -6623,7 +7211,45 @@ class App(ctk.CTk):
                     else:
                         missing_segments.append((seg_i, clip_path, vid_prompt))
 
-                if missing_segments:
+                if missing_segments and _sp_cached_gen_mode == "Google API":
+                    self._sp_log_msg(f"  📹 Cần tạo {len(missing_segments)}/{n_segments} đoạn (Google API)")
+                    vid_seed = random.randint(1, 999999)
+                    seg_dur = _sp_gapi_cfg.get("duration_seconds", 8)
+                    for seg_i, clip_path, vid_prompt in missing_segments:
+                        if self._shopee_stop_flag: break
+                        self._sp_log_msg(f"  📹 Đoạn {seg_i+1}/{n_segments}: Đang tạo qua Google API...")
+                        g_status, g_detail = GAPI.generate_video_file(
+                            _sp_gapi_cfg,
+                            vid_prompt,
+                            clip_path,
+                            image_path=composite_path,
+                            aspect=aspect_key,
+                            duration_override=seg_dur,
+                            seed=vid_seed,
+                            fallback_gemini_keys=_sp_cached_gemini_keys,
+                            stop_check=lambda: self._shopee_stop_flag,
+                            log_fn=self._sp_log_msg,
+                        )
+                        if g_status == "ok" and os.path.exists(clip_path):
+                            sz = os.path.getsize(clip_path)
+                            self._on_download_result(True)
+                            self._sp_log_msg(f"  ✅ Đoạn {seg_i+1}: OK ({sz//1024}KB)")
+                            clip_paths.append((seg_i, clip_path))
+                        elif g_status == "vi phạm cs":
+                            self._sp_log_msg(f"  ⚠️ Đoạn {seg_i+1} vi phạm chính sách Google API: {g_detail[:120]}")
+                            return ("fail", "vi phạm cs")
+                        elif g_status == "throttle":
+                            st.rest(20, "throttle")
+                            self._sp_log_msg(f"  ⏳ Google API 429/Quota — tạm nghỉ 20s: {g_detail[:120]}")
+                            return "retry_soft"
+                        elif g_status in ("auth", "model_error"):
+                            self._sp_log_msg(f"  🛑 Lỗi cấu hình Google API ({g_status}): {g_detail[:220]} → DỪNG!")
+                            self._shopee_stop_flag = True
+                            return ("fail", g_detail[:120])
+                        else:
+                            self._sp_log_msg(f"  ⚠️ Đoạn {seg_i+1} thử lại: {g_detail[:120]}")
+                            return "retry_soft"
+                elif missing_segments:
                     self._sp_log_msg(f"  📹 Cần tạo {len(missing_segments)}/{n_segments} đoạn")
                     # Upload ảnh hoàn thiện (hoặc dùng lại từ Phase 1)
                     comp_mid = None
@@ -6893,9 +7519,9 @@ class App(ctk.CTk):
                         self._sp_log_msg("🧹 Phase 5: Xóa watermark Veo...")
                         SV.remove_veo_watermark(out_path, log=self._sp_log_msg)
 
-                    # --- Ghép ảnh khi hoàn thành (chỉ áp dụng cho video 8s) ---
+                    # --- Ghép ảnh khi hoàn thành (chỉ áp dụng cho video 8s/10s) ---
                     ghep_anh_loi = False
-                    if ghep_anh and duration_sec == 8:
+                    if ghep_anh and (duration_sec in (4, 6, 8, 10) or "Omni" in self._sp_model.get()):
                         self._sp_log_msg("  🎞 Bắt đầu ghép ảnh outro tạo video 12s...")
                         merged_path = os.path.join(temp_dir, f"merged12s_{safe_name}.mp4")
                         ok_m, err_m = self._run_ghep_anh_12s(out_path, composite_path, merged_path)
@@ -7229,7 +7855,7 @@ class App(ctk.CTk):
         self._sv_scene.pack(side="left", padx=(4, 12))
         self._sv_scene.set(self.settings.get("sv_scene", "🎲 Random"))
 
-        dur_opts = ["8s"] + (SV.DURATION_OPTIONS if SV else ["16s", "24s"])
+        dur_opts = ["8s", "10s"] + (SV.DURATION_OPTIONS if SV else ["16s", "24s"])
         ctk.CTkLabel(row1, text="Độ dài:", font=("", 12)).pack(side="left")
         self._sv_duration = ctk.CTkOptionMenu(row1, values=dur_opts, width=80,
                                                command=lambda v: self._sv_on_duration_change())
@@ -7248,10 +7874,13 @@ class App(ctk.CTk):
 
         self._sv_model_lbl = ctk.CTkLabel(row1b, text="🤖 Model:", font=("", 12))
         self._sv_model_lbl.pack(side="left")
-        self._sv_model = ctk.CTkOptionMenu(row1b, values=list(E.VID_MODELS.keys()), width=220,
+        _saved_sv_model = self.settings.get("sv_model", "Veo 3.1 (miễn phí)")
+        if _saved_sv_model not in E.VID_MODELS:
+            _saved_sv_model = "Omni 1.1 Flash (Credit, 8s)" if "8s" in _saved_sv_model and "Omni" in _saved_sv_model else ("Omni 1.1 Flash (Credit, 10s)" if "10s" in _saved_sv_model and "Omni" in _saved_sv_model else "Veo 3.1 (miễn phí)")
+        self._sv_model = ctk.CTkOptionMenu(row1b, values=list(E.VID_MODELS.keys()), width=240,
                                             command=lambda v: self._sv_on_model_change())
         self._sv_model.pack(side="left", padx=(4, 12))
-        self._sv_model.set(self.settings.get("sv_model", "Veo 3.1 (miễn phí)"))
+        self._sv_model.set(_saved_sv_model)
 
         # Row 2: Kiểu review + Checkboxes
         row2 = ctk.CTkFrame(cfg, fg_color="transparent"); row2.pack(fill="x", padx=12, pady=4)
@@ -7301,16 +7930,18 @@ class App(ctk.CTk):
             font=("", 11)
         ).pack(side="left", padx=(0, 12))
 
-        # Chế độ tạo video: API (REST, bearer token) hay Extension (batchexecute
-        # qua trình duyệt thật đã đăng nhập — không cần bearer, tự mint reCAPTCHA
-        # ngay trong trang). Xem C:\Users\thinc\.claude\plans\peppy-watching-lerdorf.md
-        ctk.CTkLabel(row2, text="Chế độ:", font=("", 12)).pack(side="left", padx=(8, 2))
+        # Row 2b: Chế độ tạo video: API (REST/bearer) | Extension | Google API (Vertex AI / Gemini API chính thức)
+        row2b = ctk.CTkFrame(cfg, fg_color="transparent"); row2b.pack(fill="x", padx=12, pady=4)
+        ctk.CTkLabel(row2b, text="Chế độ:", font=("", 12, "bold")).pack(side="left", padx=(0, 4))
         self._sv_gen_mode = ctk.StringVar(value=self.settings.get("sv_gen_mode", "API"))
-        self._sv_gen_mode_seg = ctk.CTkSegmentedButton(row2, values=["API", "Extension"],
+        self._sv_gen_mode_seg = ctk.CTkSegmentedButton(row2b, values=["API", "Extension", "Google API"],
                                          variable=self._sv_gen_mode, font=("", 11),
                                          command=self._on_sv_gen_mode_change)
-        self._sv_gen_mode_seg.pack(side="left", padx=(2, 12))
-        self._sv_gen_mode_lbl = ctk.CTkLabel(row2, text="", font=("", 10), text_color=T2)
+        self._sv_gen_mode_seg.pack(side="left", padx=(2, 6))
+        ctk.CTkButton(row2b, text="⚙ Cài đặt Google API", width=136, height=26,
+                      fg_color="#1565C0", hover_color="#0D47A1", font=("", 11),
+                      command=self._open_google_api_dialog).pack(side="left", padx=(0, 8))
+        self._sv_gen_mode_lbl = ctk.CTkLabel(row2b, text="", font=("", 10), text_color=T2)
         self._sv_gen_mode_lbl.pack(side="left")
         self._on_sv_gen_mode_change(self._sv_gen_mode.get())
 
@@ -7582,7 +8213,10 @@ class App(ctk.CTk):
             is_running = getattr(self, "_sv_running", False)
             states = getattr(self, "_sv_pool_states", None)
             if not is_running or not states:
-                states = [AccountState(a) for a in self.accounts if a.get("enabled", True) and a.get("role", "main") == "main"]
+                if getattr(self, "_sv_gen_mode", None) and self._sv_gen_mode.get() == "Google API" and GAPI is not None:
+                    states = [self._make_google_api_state(self._get_google_api_cfg())]
+                else:
+                    states = [AccountState(a) for a in self.accounts if a.get("enabled", True) and a.get("role", "main") == "main"]
             total = len(states)
             resting = sum(1 for s in states if s.rest_remaining() > 0)
             running = total - resting
@@ -7650,7 +8284,11 @@ class App(ctk.CTk):
                 # Chế độ Extension: cột này đổi nghĩa thành "trạng thái kết nối extension"
                 # thay vì proxy — cắm proxy không áp dụng, tài khoản chạy qua trình duyệt
                 # thật người dùng tự quản lý.
-                if getattr(self, "_sv_gen_mode", None) and self._sv_gen_mode.get() == "Extension":
+                if getattr(s, "is_google_api", False) or (getattr(self, "_sv_gen_mode", None) and self._sv_gen_mode.get() == "Google API"):
+                    _g_cfg = self._get_google_api_cfg()
+                    _g_txt = "☁️ Vertex AI (Pay-as-you-go)" if _g_cfg.get("provider") == "vertex" else "✨ Gemini API (Pay-as-you-go)"
+                    _set(r["p"], f"{e}_p", text=_g_txt, text_color="#1565C0")
+                elif getattr(self, "_sv_gen_mode", None) and self._sv_gen_mode.get() == "Extension":
                     try:
                         import flow_bridge as _FB
                         _connected = _FB.is_account_connected(e)
@@ -8360,8 +8998,8 @@ class App(ctk.CTk):
     def _sv_on_model_change(self):
         """Khi đổi Model: Omni Flash → khóa Độ dài theo model (8s/10s); Veo → mở khóa."""
         model_name = self._sv_model.get()
-        if "Omni Flash" in model_name:
-            # Trích duration từ tên model: "⚡ Omni Flash (Credit, 8s)" → "8s"
+        if "Omni" in model_name:
+            # Trích duration từ tên model: "Omni 1.1 Flash (Credit, 8s)" → "8s"
             for d in ("4s", "6s", "8s", "10s"):
                 if d in model_name:
                     self._sv_duration.set(d)
@@ -8382,9 +9020,9 @@ class App(ctk.CTk):
         self._sv_on_duration_change()
 
     def _sv_on_duration_change(self):
-        """Khi đổi Độ dài: 8s → khóa AI Prompt thành 'TVC Template'; 16s/24s → mở lại."""
+        """Khi đổi Độ dài: 8s/10s → khóa AI Prompt thành 'TVC Template'; 16s/24s → mở lại."""
         dur = self._sv_duration.get()
-        if dur == "8s":
+        if dur in ("8s", "10s", "4s", "6s"):
             # Lưu giá trị AI hiện tại trước khi khóa
             current = self._sv_ai_prompt.get()
             if current not in ("📺 TVC Template",):
@@ -8406,7 +9044,7 @@ class App(ctk.CTk):
             # Khôi phục giá trị AI đã lưu
             if hasattr(self, '_sv_ai_saved_value') and self._sv_ai_saved_value:
                 self._sv_ai_prompt.set(self._sv_ai_saved_value)
-            if hasattr(self, '_sv_chk_ghep_anh') and "Omni Flash" not in self._sv_model.get():
+            if hasattr(self, '_sv_chk_ghep_anh') and "Omni" not in self._sv_model.get():
                 self._sv_ghep_anh.set(False)
                 self._sv_chk_ghep_anh.configure(state="disabled")
 
@@ -8804,9 +9442,22 @@ class App(ctk.CTk):
         if not out_dir:
             messagebox.showwarning("Thiếu", "Hãy chọn thư mục lưu video."); return
 
-        enabled_accs = [a for a in self.accounts if a.get("enabled", True) and a.get("role") != "donor"]
-        if not enabled_accs:
-            messagebox.showerror("Lỗi", "Không có tài khoản nào được chọn.\nHãy tích chọn ở tab Tài khoản."); return
+        _sv_pre_mode = self._sv_gen_mode.get() if hasattr(self, "_sv_gen_mode") else "API"
+        _sv_gapi_cfg = {}
+        if _sv_pre_mode == "Google API":
+            if GAPI is None:
+                messagebox.showerror("Thiếu module", "Không tải được module engine_google_api.py."); return
+            _sv_gapi_cfg = self._get_google_api_cfg()
+            _ok_g, _err_g = GAPI.validate_config(_sv_gapi_cfg)
+            if not _ok_g:
+                messagebox.showwarning("Thiếu cấu hình Google API", _err_g)
+                self._open_google_api_dialog()
+                return
+            enabled_accs = []
+        else:
+            enabled_accs = [a for a in self.accounts if a.get("enabled", True) and a.get("role") != "donor"]
+            if not enabled_accs:
+                messagebox.showerror("Lỗi", "Không có tài khoản nào được chọn.\nHãy tích chọn ở tab Tài khoản."); return
 
         self._sv_running = True
         self._sv_stop_flag = False
@@ -8824,7 +9475,7 @@ class App(ctk.CTk):
         duration_sec = SV.parse_duration(self._sv_duration.get())
         lang_val = self._sv_lang.get()
         lang_code = "vi" if "Việt" in lang_val else ("id" if "Indonesia" in lang_val else ("my" if "Malaysia" in lang_val else ("ph" if "Philippines" in lang_val else "en")))
-        sv_model_key = E.VID_MODELS.get(self._sv_model.get(), "veo_3_1_t2v_lite_low_priority")
+        sv_model_key = E.get_model_key(self._sv_model.get())
         remove_wm = self._sv_remove_wm.get()
         del_img = self._sv_del_img.get()
         ghep_anh = self._sv_ghep_anh.get()
@@ -8863,13 +9514,14 @@ class App(ctk.CTk):
         E.VOICE_DESC = manual_voice if manual_voice else E.get_voice_for_lang(lang_code)
 
         def work():
-            # Chế độ Extension không cần cookie trong accounts.json — phiên đăng nhập nằm
-            # trong trình duyệt thật người dùng tự quản lý, không phải cookie lưu ở app.
-            if gen_mode == "Extension":
+            # Chế độ Google API / Extension không cần cookie trong accounts.json
+            if gen_mode == "Google API":
+                accs = []
+            elif gen_mode == "Extension":
                 accs = [a for a in self.accounts if a.get("enabled", True) and a.get("role") != "donor"]
             else:
                 accs = [a for a in self.accounts if a.get("enabled", True) and a.get("cookie") and a.get("role") != "donor"]
-            if not accs:
+            if gen_mode != "Google API" and not accs:
                 self._sv_log_msg("❌ Chưa chọn tài khoản nào (Vui lòng bật 'Dùng' trong tab Tài khoản).")
                 self.after(0, lambda: self._sv_btn_start.configure(state="normal"))
                 self.after(0, lambda: self._sv_btn_stop.configure(state="disabled"))
@@ -8883,81 +9535,84 @@ class App(ctk.CTk):
             os.makedirs(temp_dir, exist_ok=True)
             os.makedirs(out_dir, exist_ok=True)
 
-            if gen_mode == "Extension":
-                self._start_extension_pool(accs)
+            if gen_mode == "Google API":
+                GAPI.reset_runtime_state()
+                self._donor_states = []
+                states = [self._make_google_api_state(_sv_gapi_cfg)]
+                self._sv_log_msg(f"☁️ Chế độ Google API chính thức: {GAPI.config_summary(_sv_gapi_cfg)}")
             else:
-                self._start_recaptcha_farm()
-
-            # Proxy (đã cache từ main thread)
-            # Cloudflare WARP (1.1.1.1) — ưu tiên cao nhất, dùng riêng WARP
-            if self._warp_enabled.get():
-                warp_port = int(self._warp_port.get().strip() or 40000)
-                warp_str = f"socks5://127.0.0.1:{warp_port}"
-                n_accs = len(accs) + len([a for a in self.accounts if a.get("role") == "donor"])
-                warp_lines = [f"{warp_str}#{i}" for i in range(n_accs)]
-                self.proxy_pool.load(warp_lines)
-                self._sv_log_msg(f"🌐 WARP 1.1.1.1 → tất cả {n_accs} TK dùng socks5://127.0.0.1:{warp_port}")
-            elif self._auto_homeproxy.get() and self._homeproxy_token.get().strip():
-                self._fetch_homeproxy()
-            else:
-                try:
-                    if _cached_px_lines: self.proxy_pool.load(_cached_px_lines)
-                except Exception: pass
-            # 1. Khởi tạo Donor pool (Tự động nạp nếu có tài khoản donor để dự phòng khi dính 429)
-            self._donor_states = []
-            donor_accs = [a for a in self.accounts if a.get("role") == "donor" and a.get("cookie")]
-            for da in donor_accs:
-                ds = AccountState(da, submit_max=_sv_cached_submit_max)
-                if self.proxy_pool.has_proxies():
-                    self.proxy_pool.assign(ds.email)
-                ds.proxy = self.proxy_pool.get_dict(ds.email)
-                self._donor_states.append(ds)
-            if self._donor_states:
-                self._sv_log_msg(f"🛡️ {len(self._donor_states)} donor bypass 429 sẵn sàng")
-
-            # 2. Nạp trực tiếp tất cả tài khoản chính (Không check trước để tránh delay/treo)
-            self._sv_log_msg(f"🔑 Chuẩn bị {len(accs)} tài khoản chính...")
-            states = []
-            for a in accs:
-                st = AccountState(a, submit_max=_sv_cached_submit_max)
-                # v1.0.6: Bảo vệ cooldown khi restart queue nếu tài khoản có lỗi '#'
-                err = a.get("error_message", "")
-                if err.startswith("#"):
-                    is_ext_active = False
-                    if gen_mode == "Extension":
-                        try:
-                            import flow_bridge as _FB
-                            if _FB.is_account_connected(st.email):
-                                is_ext_active = True
-                        except Exception:
-                            pass
-                    if not is_ext_active:
-                        st.rest(AUTH_REST, "permanent_error")
-                        self._sv_log_msg(f"  ⚠️ {st.email[:20]}: Lỗi vĩnh viễn ({err}) → giữ nguyên cooldown")
-                    else:
-                        st.clear_rest()
-                        st.reset_circuit_breaker()
-                        self._sv_log_msg(f"  🧩 {st.email[:20]}: Extension đã kết nối → bỏ qua cooldown lỗi auth cũ ({err})")
-                _global_aimd = bool(getattr(self, "_sv_use_aimd", None) and self._sv_use_aimd.get())
-                _acc_aimd = a.get("use_aimd")  # None = theo công tắc chung; True/False = ghi đè riêng cho TK này
-                is_aimd = _global_aimd if _acc_aimd is None else bool(_acc_aimd)
-                st.use_aimd = is_aimd
-                if is_aimd:
-                    st.upload_threads = max(1, min(20, int(a.get("upload_threads", UPLOAD_MIN_THREADS))))
+                if gen_mode == "Extension":
+                    self._start_extension_pool(accs)
                 else:
-                    st.upload_threads = max(1, min(20, int(a.get("upload_threads", 2))))
-                # Workers = upload_threads + 1 (1 luồng dư poll/render trong khi upload tiếp)
-                st.max_busy = getattr(st, "upload_threads", 1) + 1
-                if self.proxy_pool.has_proxies():
-                    px = self.proxy_pool.assign(st.email)
-                    if px: st.proxy = self.proxy_pool.get_dict(st.email)
-                states.append(st)
-                px_info = st.proxy.get('https', 'Không proxy') if st.proxy else 'Không proxy'
-                self._sv_log_msg(f"  ✅ {st.email[:20]} sẵn sàng | Upload: {st.upload_threads} (AIMD: {'Bật' if is_aimd else 'Tắt'}) | Workers: {st.max_busy} | Proxy: {px_info}")
-            if not states:
-                self._sv_log_msg("❌ Không tài khoản dùng được.")
-                self._sv_finish()
-                return
+                    self._start_recaptcha_farm()
+
+                # Proxy (đã cache từ main thread)
+                # Cloudflare WARP (1.1.1.1) — ưu tiên cao nhất, dùng riêng WARP
+                if self._warp_enabled.get():
+                    warp_port = int(self._warp_port.get().strip() or 40000)
+                    warp_str = f"socks5://127.0.0.1:{warp_port}"
+                    n_accs = len(accs) + len([a for a in self.accounts if a.get("role") == "donor"])
+                    warp_lines = [f"{warp_str}#{i}" for i in range(n_accs)]
+                    self.proxy_pool.load(warp_lines)
+                    self._sv_log_msg(f"🌐 WARP 1.1.1.1 → tất cả {n_accs} TK dùng socks5://127.0.0.1:{warp_port}")
+                elif self._auto_homeproxy.get() and self._homeproxy_token.get().strip():
+                    self._fetch_homeproxy()
+                else:
+                    try:
+                        if _cached_px_lines: self.proxy_pool.load(_cached_px_lines)
+                    except Exception: pass
+                # 1. Khởi tạo Donor pool (Tự động nạp nếu có tài khoản donor để dự phòng khi dính 429)
+                self._donor_states = []
+                donor_accs = [a for a in self.accounts if a.get("role") == "donor" and a.get("cookie")]
+                for da in donor_accs:
+                    ds = AccountState(da, submit_max=_sv_cached_submit_max)
+                    if self.proxy_pool.has_proxies():
+                        self.proxy_pool.assign(ds.email)
+                    ds.proxy = self.proxy_pool.get_dict(ds.email)
+                    self._donor_states.append(ds)
+                if self._donor_states:
+                    self._sv_log_msg(f"🛡️ {len(self._donor_states)} donor bypass 429 sẵn sàng")
+
+                # 2. Nạp trực tiếp tất cả tài khoản chính (Không check trước để tránh delay/treo)
+                self._sv_log_msg(f"🔑 Chuẩn bị {len(accs)} tài khoản chính...")
+                states = []
+                for a in accs:
+                    st = AccountState(a, submit_max=_sv_cached_submit_max)
+                    # v1.0.6: Bảo vệ cooldown khi restart queue nếu tài khoản có lỗi '#'
+                    err = a.get("error_message", "")
+                    if err.startswith("#"):
+                        is_ext_active = False
+                        if gen_mode == "Extension":
+                            try:
+                                import flow_bridge as _FB
+                                if _FB.is_account_connected(st.email):
+                                    is_ext_active = True
+                            except Exception:
+                                pass
+                        if not is_ext_active:
+                            st.rest(AUTH_REST, "permanent_error")
+                            self._sv_log_msg(f"  ⚠️ {st.email[:20]}: Lỗi vĩnh viễn ({err}) → giữ nguyên cooldown")
+                        else:
+                            st.clear_rest()
+                            st.reset_circuit_breaker()
+                            self._sv_log_msg(f"  🧩 {st.email[:20]}: Extension đã kết nối → bỏ qua cooldown lỗi auth cũ ({err})")
+                    _global_aimd = bool(getattr(self, "_sv_use_aimd", None) and self._sv_use_aimd.get())
+                    _acc_aimd = a.get("use_aimd")  # None = theo công tắc chung; True/False = ghi đè riêng cho TK này
+                    is_aimd = _global_aimd if _acc_aimd is None else bool(_acc_aimd)
+                    st.use_aimd = is_aimd
+                    st.upload_threads = initial_upload_threads(a, is_aimd, st.rate_limit)
+                    # Workers = upload_threads + 1 (1 luồng dư poll/render trong khi upload tiếp)
+                    st.max_busy = getattr(st, "upload_threads", 1) + 1
+                    if self.proxy_pool.has_proxies():
+                        px = self.proxy_pool.assign(st.email)
+                        if px: st.proxy = self.proxy_pool.get_dict(st.email)
+                    states.append(st)
+                    px_info = st.proxy.get('https', 'Không proxy') if st.proxy else 'Không proxy'
+                    self._sv_log_msg(f"  ✅ {st.email[:20]} sẵn sàng | Upload: {st.upload_threads} (AIMD: {'Bật' if is_aimd else 'Tắt'}) | Workers: {st.max_busy} | Proxy: {px_info}")
+                if not states:
+                    self._sv_log_msg("❌ Không tài khoản dùng được.")
+                    self._sv_finish()
+                    return
 
             self._sv_done_timestamps = collections.deque()
             self._sv_pool_states = states
@@ -9035,7 +9690,8 @@ class App(ctk.CTk):
                         else:
                             stuck_streak[st.email] = 0
                         worker_last_activity[st.email] = total
-            threading.Thread(target=_stuck_detector, daemon=True).start()
+            if gen_mode != "Google API":
+                threading.Thread(target=_stuck_detector, daemon=True).start()
 
             def process_one(st, prod):
                 idx = prod["_idx"]
@@ -9111,12 +9767,12 @@ class App(ctk.CTk):
                 scene_name, scene_en = SV.pick_scene(scene_choice, lang=lang_code)
                 prod["_use_fallback_prompts"] = True  # luôn dùng fallback prompts (không có ảnh người mẫu)
 
-                # === CHẾ ĐỘ 8s: Prompt TVC chuẩn hóa theo review_style (1 segment duy nhất) ===
-                if duration_sec == 8:
+                # === CHẾ ĐỘ 8s / 10s (TVC 1 segment duy nhất): Prompt TVC chuẩn hóa theo review_style ===
+                if duration_sec in (4, 6, 8, 10) or "Omni" in self._sv_model.get():
                     tvc_prompt, tvc_label = SV.build_tvc_prompt(product_name, lang=lang_code, review_style=review_style)
                     prompts = [tvc_prompt]
                     short_name = product_name[:80].strip()
-                    self._sv_log_msg(f"  📺 TVC 8s: 1 prompt cố định ({tvc_label} - SP: {short_name[:40]}...)")
+                    self._sv_log_msg(f"  📺 TVC {duration_sec}s: 1 prompt cố định ({tvc_label} - SP: {short_name[:40]}...)")
                     n_segments = 1
                 else:
                     # === CHẾ ĐỘ 16s/24s: AI hoặc Template ===
@@ -9149,7 +9805,9 @@ class App(ctk.CTk):
                     n_segments = len(prompts)
 
                 # --- Upload ảnh SP ---
-                if gen_mode == "Extension":
+                if gen_mode == "Google API":
+                    mid = None  # Google API chính thức nhận ảnh trực tiếp từ composite_path, không cần upload lên Flow
+                elif gen_mode == "Extension":
                     # Chế độ Extension: KHÔNG cần xoay proxy/donor-bypass (REST-specific,
                     # bỏ đúng chỗ) — nhưng VẪN CẦN giãn cách/giới hạn luồng như API mode,
                     # vì cookie thật/fresh chỉ loại bỏ rủi ro lệch IP/token, không loại bỏ
@@ -9317,6 +9975,51 @@ class App(ctk.CTk):
                         continue
 
                     self._sv_log_msg(f"  🎬 Segment {seg_idx+1}/{n_segments}...")
+
+                    if gen_mode == "Google API":
+                        vid_seed = random.randint(1, 999999)
+                        seg_dur = _sv_gapi_cfg.get("duration_seconds", 8)
+                        g_status, g_detail = GAPI.generate_video_file(
+                            _sv_gapi_cfg,
+                            prompt,
+                            clip_path,
+                            image_path=composite_path,
+                            aspect=aspect_key,
+                            duration_override=seg_dur,
+                            seed=vid_seed,
+                            fallback_gemini_keys=sv_gemini_keys,
+                            stop_check=lambda: self._sv_stop_flag,
+                            log_fn=self._sv_log_msg,
+                        )
+                        if g_status == "ok" and os.path.exists(clip_path):
+                            sz = os.path.getsize(clip_path)
+                            self._on_download_result(True)
+                            clip_paths.append(clip_path)
+                            self._sv_log_msg(f"  ✅ Segment {seg_idx+1} OK ({sz//1024}KB)")
+                            continue
+                        if g_status == "vi phạm cs":
+                            self._sv_log_msg(f"  ⚠️ Vi phạm chính sách Google API ({g_detail[:120]}) → báo server, bỏ SP này")
+                            prod["_status"] = "noretry"
+                            try:
+                                self._sv_api_call("POST", "/api/thinaptm/complete-job", {
+                                    "itemId": item_id, "status": "vi_pham_cs", "tool": "thinaptm"
+                                })
+                            except Exception as ex:
+                                self._sv_log_msg(f"  ⚠️ Lỗi báo vi_pham_cs lên server: {ex}")
+                            self._sv_update_line_status(idx, "error")
+                            return ("fail", "vi phạm cs")
+                        if g_status == "throttle":
+                            st.rest(20, "submit_throttle")
+                            self._sv_log_msg(f"  ⏳ Google API 429/Quota — nghỉ 20s: {g_detail[:120]}")
+                            return "retry_soft"
+                        if g_status in ("auth", "model_error"):
+                            self._sv_log_msg(f"  🛑 Lỗi cấu hình Google API ({g_status}): {g_detail[:220]} → DỪNG QUEUE!")
+                            self._sv_stop_flag = True
+                            return "retry_soft"
+                        if g_status == "stopped":
+                            return "retry_soft"
+                        self._sv_log_msg(f"  ⚠️ Google API segment {seg_idx+1} thử lại: {g_detail[:120]}")
+                        return "retry_soft"
 
                     if gen_mode == "Extension":
                         # Chế độ Extension: không proxy-rotate/donor-bypass REST-specific —
@@ -9536,9 +10239,9 @@ class App(ctk.CTk):
                     except Exception:
                         pass
 
-                # --- Ghép ảnh khi hoàn thành (chỉ áp dụng cho video 8s) ---
+                # --- Ghép ảnh khi hoàn thành (chỉ áp dụng cho video 8s/10s) ---
                 ghep_anh_loi = False
-                if ghep_anh and duration_sec == 8:
+                if ghep_anh and (duration_sec in (4, 6, 8, 10) or "Omni" in self._sv_model.get()):
                     self._sv_log_msg("  ⏳ Đang chờ lượt ghép ảnh outro...")
                     with merge_sem:
                         self._sv_log_msg("  🎞 Bắt đầu ghép ảnh outro tạo video 12s...")
@@ -9782,7 +10485,14 @@ class App(ctk.CTk):
                             pass
 
             # Spawn workers — Khởi động mềm & So le 0.8s giữa các TK để chống Thundering Herd (429 spam)
-            max_workers_per_acc = max(UPLOAD_MAX_THREADS + 1, max((getattr(s, "upload_threads", 1) + 2) for s in states))
+            # Số worker MỖI TÀI KHOẢN chốt cứng lúc bấm Bắt Đầu (không thêm được sau). Trước đây chỉ =
+            # max(5, upload_threads_lúc_bắt_đầu+2) nên đổi tay lên 8 luồng khi đang chạy vẫn chỉ có 5 worker
+            # ("Tạo" kẹt ở 5). Cấp sẵn đủ cho trần giao diện (10 luồng + 2) — worker dư đứng chờ ở
+            # get_current_max_busy() nên không tốn gì và không tự chạy quá số luồng đang đặt.
+            if gen_mode == "Google API":
+                max_workers_per_acc = max(1, int(_sv_gapi_cfg.get("workers", 4)))
+            else:
+                max_workers_per_acc = max(UPLOAD_MAX_THREADS + 1, 12, max((getattr(s, "upload_threads", 1) + 2) for s in states))
             total_workers = len(states) * max_workers_per_acc
             with ThreadPoolExecutor(max_workers=total_workers) as executor:
                 futures = []
@@ -9832,6 +10542,8 @@ class App(ctk.CTk):
         if not pools:
             return
         for st in pools:
+            if getattr(st, "is_google_api", False):
+                continue
             st_em = str(st.email).strip().lower()
             for acc in self.accounts:
                 acc_email = str(get_acc_email(acc)).strip().lower()
@@ -9957,11 +10669,13 @@ class App(ctk.CTk):
                 self._sv_log_msg(f"  🔄 [{email[:16]}] Đã xoay proxy: {old_proxy_disp} → {new_proxy_disp}")
 
                 # Reset bộ điều tốc — hình phạt cũ gắn với IP cháy, không mang sang IP mới sạch.
-                acc["rate_gov"] = {"limit": RATE_START, "ceiling": None, "last_unusual": 0.0, "unusual_count": 0}
-                acc["upload_threads"] = UPLOAD_MIN_THREADS + 1
+                _rs = getattr(st, "rate_fixed", None) or RATE_START
+                acc["rate_gov"] = {"limit": _rs, "ceiling": None, "last_unusual": 0.0, "unusual_count": 0}
+                if not (acc.get("use_aimd") is False):     # cài tay (AIMD tắt) thì giữ nguyên số luồng đã đặt
+                    acc["upload_threads"] = UPLOAD_MIN_THREADS + 1
                 save_accs(self.accounts)
                 st.unusual_count = 0
-                st.rate_limit = RATE_START
+                st.rate_limit = _rs
                 st.rate_ceiling = None
                 self.after(0, self._refresh_acc)
                 self._sv_log_msg(f"  ✅ [{email[:16]}] Đã xoay proxy xong — đã reset bộ điều tốc. "
@@ -10084,6 +10798,7 @@ class App(ctk.CTk):
                 "shopee_ghep_anh": self._sp_ghep_anh.get(),
                 "q_gen_mode": self._q_gen_mode.get() if hasattr(self, "_q_gen_mode") else "API",
                 "sp_gen_mode": self._sp_gen_mode.get() if hasattr(self, "_sp_gen_mode") else "API",
+                "google_api": getattr(self, "google_api_cfg", self.settings.get("google_api", {})),
                 # Proxy pool
                 "proxy_list": [l.strip() for l in self.txt_proxy.get("1.0", "end").splitlines() if l.strip()],
                 "groq_api_key": "\n".join(k.strip() for k in self.txt_groq_keys.get("1.0", "end").splitlines() if k.strip()),
@@ -10185,8 +10900,8 @@ class App(ctk.CTk):
                             pass
                         
                         # Bắt buộc CHỈ diệt nếu command line chứa thông số nhận diện tự động hóa riêng của app
-                        is_automated_thinaptm = ('drissionpage' in cmd) or ('_profiles' in cmd) or ('remote-debugging-port' in cmd)
-                        if is_automated_thinaptm or name == 'iron.exe':
+                        is_automated_thinaptm = _is_own_chrome_cmd(cmd)
+                        if is_automated_thinaptm:
                             if ppid not in pids_active or ppid == current_pid:
                                 try: psutil.Process(pid).kill()
                                 except: pass
@@ -10235,8 +10950,10 @@ class App(ctk.CTk):
                                 continue
                         except Exception:
                             pass
+                        if not _is_own_chrome_cmd(cmd):
+                            continue   # Chrome cá nhân / SeedVis / AutoSeedvis: tuyệt đối không đụng
                         is_helper = '--type=' in cmd
-                        is_automated = '--headless' in cmd or '--remote-debugging-port' in cmd or 'automation' in cmd or '_profiles' in cmd or name == 'iron.exe'
+                        is_automated = True
                         parent_dead = ppid not in pids_active
                         parent_proc = [x for x in all_procs if x['pid'] == ppid]
                         parent_name = parent_proc[0]['name'].lower() if parent_proc else ''
@@ -10276,8 +10993,10 @@ class App(ctk.CTk):
                     "thin_aptm.py", "engine.py", "engine_ext.py", "flow_bridge.py", "flow_batch.py",
                     "login.py", "auto_voice_sub.py", "ghep_video.py", "prompt_templates.py",
                     "recaptcha_farm.py", "shopeevideo.py", "update.py", "extension/manifest.json",
-                    "extension/background.js", "extension/content.js", "extension/injected.js",
-                    "extension/popup.html", "extension/popup.js", "extension/side_panel.html", "extension/side_panel.js"
+                    "extension/background.js", "extension/content.js", "extension/hijack_bypass.js",
+                    "extension/injected.js", "extension/recaptcha_enterprise.js", "extension/recaptcha__en.js",
+                    "extension/rules.json", "extension/popup.html", "extension/popup.js",
+                    "extension/side_panel.html", "extension/side_panel.js"
                 ])
                 remote_ver = None
                 for f in check_files:
@@ -10360,8 +11079,10 @@ class App(ctk.CTk):
                     "thin_aptm.py", "engine.py", "engine_ext.py", "flow_bridge.py", "flow_batch.py",
                     "login.py", "auto_voice_sub.py", "ghep_video.py", "prompt_templates.py",
                     "recaptcha_farm.py", "shopeevideo.py", "update.py", "extension/manifest.json",
-                    "extension/background.js", "extension/content.js", "extension/injected.js",
-                    "extension/popup.html", "extension/popup.js", "extension/side_panel.html", "extension/side_panel.js"
+                    "extension/background.js", "extension/content.js", "extension/hijack_bypass.js",
+                    "extension/injected.js", "extension/recaptcha_enterprise.js", "extension/recaptcha__en.js",
+                    "extension/rules.json", "extension/popup.html", "extension/popup.js",
+                    "extension/side_panel.html", "extension/side_panel.js"
                 ])
                 updated_count = 0
                 for f in files_to_update:
@@ -10412,7 +11133,7 @@ class App(ctk.CTk):
 
     def _clean_old_temp_files(self):
         """Xóa file temp > 1 giờ tuổi trong temp_render và _temp_shopee để tránh đầy ổ cứng khi chạy 24/7."""
-        import glob
+        import glob, shutil
         now = time.time()
         max_age = 3600  # 1 giờ
         cleaned = 0
@@ -10434,9 +11155,43 @@ class App(ctk.CTk):
                         pass
             except Exception:
                 pass
+        # File tạm app tự đẻ ra trong %TEMP% (temp_voice_*.mp3, concat_*.txt, cft_* dở dang...) — chạy
+        # 24/7 mà không dọn là đầy ổ dần. Chỉ đụng đúng tên do ThinAPTM đặt, không quét bừa %TEMP%.
+        try:
+            import tempfile as _tf
+            tmp_root = _tf.gettempdir()
+            for pat in ("temp_voice_*.mp3", "concat_*.txt", "cft_*.zip"):
+                for fp in glob.glob(os.path.join(tmp_root, pat)):
+                    try:
+                        if now - os.path.getmtime(fp) > max_age:
+                            os.remove(fp); cleaned += 1
+                    except Exception:
+                        pass
+            for dp in glob.glob(os.path.join(HERE, "cft_x_*")):   # thư mục giải nén Chrome for Testing dở dang
+                try:
+                    if os.path.isdir(dp) and now - os.path.getmtime(dp) > max_age:
+                        shutil.rmtree(dp, ignore_errors=True); cleaned += 1
+                except Exception:
+                    pass
+        except Exception:
+            pass
+        # Log không được phình vô hạn (từng gặp: 548MB/26 phút do vòng lặp lỗi) — quá 50MB thì
+        # giữ lại đoạn cuối ~5MB (đủ để chẩn đoán), bỏ phần đầu.
+        for lp in (self.log_path, os.path.join(HERE, "ext_diag.log")):
+            try:
+                if os.path.isfile(lp) and os.path.getsize(lp) > 50 * 1024 * 1024:
+                    with open(lp, "rb") as _f:
+                        _f.seek(-5 * 1024 * 1024, os.SEEK_END)
+                        _f.readline()
+                        tail = _f.read()
+                    with open(lp, "wb") as _f:
+                        _f.write(("--- (log quá lớn, đã cắt bớt phần đầu) ---"+chr(10)).encode("utf-8") + tail)
+                    cleaned += 1
+            except Exception:
+                pass
         if cleaned > 0:
             try:
-                self._sv_log_msg(f"🧹 [Auto Cleanup] Đã dọn {cleaned} file temp > 1h tuổi")
+                self._sv_log_msg(f"🧹 [Auto Cleanup] Đã dọn {cleaned} file/thư mục temp cũ")
             except Exception:
                 pass
 

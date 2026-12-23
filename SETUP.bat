@@ -23,9 +23,11 @@ echo.
 echo [3/3] Cai thu vien cho phan mem...
 python -m pip install -r requirements.txt
 echo.
+echo [4/4] Tai Chrome for Testing (dung cho che do Extension, chi tai 1 lan)...
+python chrome_setup.py
+echo.
 echo LUU Y MOI TRUONG:
-echo 1. Tinh nang "Tu login/DrissionPage" CAN CO Google Chrome cai san tren may.
-echo 2. Tinh nang "Ghep video / Phu de / Nhac nen" CAN CO FFmpeg trong PATH.
+echo 1. Tinh nang "Ghep video / Phu de / Nhac nen" CAN CO FFmpeg trong PATH.
 echo.
 echo ============================================
 echo    CAI XONG! Chay  CHAY.bat  de mo tool.

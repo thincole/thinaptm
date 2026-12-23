@@ -153,10 +153,52 @@ CHECK = f"{BASE}/video:batchCheckAsyncVideoGenerationStatus?key={KEY}"
 VID_ASPECTS = {"Dọc 9:16 (TikTok)": "VIDEO_ASPECT_RATIO_PORTRAIT", "Ngang 16:9": "VIDEO_ASPECT_RATIO_LANDSCAPE"}
 IMG_ASPECTS = {"Dọc 9:16 (TikTok)": "IMAGE_ASPECT_RATIO_PORTRAIT", "Ngang 16:9": "IMAGE_ASPECT_RATIO_LANDSCAPE", "Vuông 1:1": "IMAGE_ASPECT_RATIO_SQUARE"}
 VID_MODELS = {
-    "Veo 3.1 (miễn phí)": "veo_3_1_t2v_lite_low_priority",
+    "Veo 3.1 (miễn phí)": "veo_3_1_i2v_lite_low_priority",
+    "Veo 3.1 - Lite (10 credit)": "veo_3_1_i2v_lite",
+    "Omni 1.1 Flash (Credit, 8s)": "abra_i2v_8s",
+    "Omni 1.1 Flash (Credit, 10s)": "abra_i2v_10s",
+}
+
+VID_MODEL_ALIASES = {
     "⚡ Omni Flash (Credit, 8s)": "abra_i2v_8s",
     "⚡ Omni Flash (Credit, 10s)": "abra_i2v_10s",
+    "Omni 1.1 Flash": "abra_i2v_8s",
+    "Veo Omni 10s": "abra_i2v_10s",
+    "Veo Omni 8s": "abra_i2v_8s",
+    "Omni 10s": "abra_i2v_10s",
+    "Omni 8s": "abra_i2v_8s",
+    "Omni Flash 10s": "abra_i2v_10s",
+    "Omni Flash 8s": "abra_i2v_8s",
+    "Veo 3.1 - Lite": "veo_3_1_i2v_lite",
+    "veo_3_1_t2v_lite_low_priority": "veo_3_1_i2v_lite_low_priority",
+    "veo_3_1_i2v_lite_low_priority": "veo_3_1_i2v_lite_low_priority",
+    "veo_3_1_i2v_lite": "veo_3_1_i2v_lite",
+    "abra_i2v_8s": "abra_i2v_8s",
+    "abra_i2v_10s": "abra_i2v_10s",
 }
+
+def get_model_key(name: str) -> str:
+    """Trả về model wire key từ tên hiển thị trên giao diện Thìn Aptm."""
+    if not name:
+        return "veo_3_1_i2v_lite_low_priority"
+    if name in VID_MODELS:
+        return VID_MODELS[name]
+    if name in VID_MODEL_ALIASES:
+        return VID_MODEL_ALIASES[name]
+    
+    # Fuzzy matching thông minh chống fallback nhầm sang Veo 3.1 Free
+    nl = name.lower()
+    if "abra_i2v_10s" in nl or ("omni" in nl and "10" in nl):
+        return "abra_i2v_10s"
+    if "abra_i2v_8s" in nl or ("omni" in nl and ("8" in nl or "flash" in nl)):
+        return "abra_i2v_8s"
+    if "lite" in nl and "credit" in nl:
+        return "veo_3_1_i2v_lite"
+    if "veo_3_1_i2v_lite" in nl:
+        return "veo_3_1_i2v_lite"
+    
+    return "veo_3_1_i2v_lite_low_priority"
+
 VID_I2V_MODELS = {
     "veo_3_1": "veo_3_1_r2v_lite_low_priority",
     "abra": None,  # Omni Flash: abra_i2v đã là i2v sẵn, không cần đổi model
@@ -170,6 +212,7 @@ VID_I2V_MODEL = "veo_3_1_r2v_lite_low_priority"
 MODEL_FALLBACK = {
     "veo_3_1_t2v_lite_low_priority": "abra_i2v_8s",
     "veo_3_1_r2v_lite_low_priority": "abra_i2v_8s",
+    "veo_3_1_i2v_lite": "abra_i2v_8s",
 }
 
 # Mô tả giọng nói cố định — gắn vào cuối mọi prompt để giữ giọng nhất quán giữa các video

@@ -1,35 +1,38 @@
 /**
  * ThinAPTM Flow Bridge — Chrome Extension Background Service Worker
  *
- * Ket noi toi flow_bridge.py (nhung trong ThinAPTM, khong phai agent FastAPI
- * rieng cua FlowKit) qua WebSocket. Mint reCAPTCHA va chay batchexecute RPC
- * cua Flow ngay trong tab da dang nhap.
+ * Kết nối tới flow_bridge.py (trong ThinAPTM) qua WebSocket. Mint reCAPTCHA và chạy batchexecute RPC
+ * của Flow ngay trong tab đã đăng nhập flow.google.com.
  *
- * Port tu extension/background.js cua du an FlowKit (E:\0 -Flowkit), rut gon:
- * - Bo hoan toan nhanh REST/Bearer cu (aisandbox-pa.googleapis.com) — Flow da
- *   ngung phat Bearer ya29 sau khi di chuyen sang flow.google.com (9/2026),
- *   nen phan proxy REST + bat token cua FlowKit la du thua cho ThinAPTM.
- * - Bo callback HTTP (sendToAgent chi con gui qua WS) — bridge cua ThinAPTM
- *   song suot phien app, khong hot-reload nhu agent FastAPI cua FlowKit nen
- *   khong can lop chiu-mat-ket-noi do.
- * - Bo khoi "telemetry gia nguoi dung" — khong ap dung cho duong batch RPC.
- * - THEM: tu nhan dien tai khoan (email) va gan vao URL WS khi ket noi — ban
- *   goc FlowKit coi moi ket noi la ngang hang/thay the cho nhau, ThinAPTM thi
- *   moi tai khoan phai luon di dung tab rieng cua no, nen can dinh danh ro.
+ * Cập nhật thuật toán mới (FlowKit v0.5.2):
+ * - Hỗ trợ 3-layer hijack bypass (Pristine, Object.assign neuter, Legacy Widget).
+ * - Bổ sung &source-path=${sourcePath} và dynamic hl vào batchexecute URL (tránh bị GEM_PIX_2 từ chối).
+ * - Tự động dọn dẹp recovery tab trong solveCaptcha để tránh rò rỉ tab.
+ * - Thêm nhãn RPC thân thiện (_RPC_LABELS) cho popup và side panel.
+ * - Hỗ trợ phương thức solve_captcha độc lập.
+ * - BẢO LƯU TOÀN BỘ LOGIC THÌN APTM:
+ *   + Cổng WebSocket: ws://127.0.0.1:9333
+ *   + Định danh email tài khoản theo ?email=...
+ *   + Tự động phát hiện Flow Project UUID từ URL và tự bấm "Dự án mới" khi cần.
+ *   + Side panel tự động mở theo phím tắt chrome.commands (open-panel).
  */
 
 const AGENT_WS_HOST = 'ws://127.0.0.1:9333';
 
-const flowUrls = ['https://flow.google.com/*'];
+const flowUrls = [
+  'https://flow.google.com/*',
+  'https://labs.google/fx/tools/flow*',
+  'https://labs.google/fx/*/tools/flow*',
+];
 const FLOW_TAB_URL = 'https://flow.google.com/';
 
 let ws = null;
 let accountEmail = null;
-let projectId = null; // Flow project id tu phat hien tu URL tab (content.js), khong phai nguoi dung go tay
+let projectId = null; // Flow project id tự phát hiện từ URL tab (content.js)
 let state = 'off'; // off | idle | running
 let manualDisconnect = false;
 let metrics = {
-  requestCount: 0,   // request tieu ton captcha (gen anh/video)
+  requestCount: 0,   // request tiêu tốn captcha (gen ảnh/video)
   successCount: 0,
   failedCount: 0,
   lastError: null,
@@ -53,7 +56,7 @@ function broadcastRequestLog() {
   chrome.runtime.sendMessage({ type: 'REQUEST_LOG_UPDATE', log: requestLog }).catch(() => {});
 }
 
-// ─── Khoi dong ────────────────────────────────────────────────
+// ─── Khởi động ────────────────────────────────────────────────
 
 let initializationPromise = null;
 
@@ -71,11 +74,6 @@ try {
   chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true }).catch(() => {});
 } catch {}
 
-// chrome.sidePanel.open() chỉ được gọi trong 1 user gesture thật (không tự mở khi
-// tab load xong) — dùng phím tắt lệnh (chrome.commands) làm cổng vào, vì ThinAPTM
-// tự động hoá bằng CDP Input.dispatchKeyEvent (Chrome coi là input thật, giống hệt
-// cơ chế Puppeteer/Playwright dùng) ngay sau khi mở trình duyệt cho tài khoản —
-// nhờ vậy panel tự hiện luôn mà không cần người dùng bấm icon thủ công.
 chrome.commands.onCommand.addListener((command, tab) => {
   if (command !== 'open-panel') return;
   const windowId = tab && tab.windowId;
@@ -103,16 +101,9 @@ async function initialize() {
   chrome.alarms.create('keepAlive', { periodInMinutes: 0.4 });
   if (autoReloadEnabled) chrome.alarms.create('tabReload', { periodInMinutes: 60 });
   if (accountEmail) connectToAgent();
-  // Chua biet email thi cho content.js bao qua SET_ACCOUNT_EMAIL roi moi connect.
 }
 
 // ─── Tự F5 tab Flow mỗi 1 giờ ─────────────────────────────────
-// Trang Flow là SPA Angular nặng, chạy liên tục nhiều giờ sẽ tích RAM dần
-// (đặc biệt danh sách project phình theo số video đã tạo) — F5 định kỳ vừa
-// giải phóng RAM vừa tự "chữa lành" nếu tab lỡ kẹt JS. KHÔNG reload khi đang
-// có request chạy dở (state === 'running') — dời lại 5 phút thay vì làm gãy
-// job đang xử lý.
-
 let autoReloadEnabled = true;
 
 async function reloadFlowTabIfIdle() {
@@ -134,14 +125,14 @@ async function reloadFlowTabIfIdle() {
 
 void ensureInitialized();
 
-// ─── WebSocket toi flow_bridge.py ───────────────────────────────
+// ─── WebSocket tới flow_bridge.py ───────────────────────────────
 
 function wsUrl() {
   return accountEmail ? `${AGENT_WS_HOST}?email=${encodeURIComponent(accountEmail)}` : AGENT_WS_HOST;
 }
 
 function connectToAgent() {
-  if (!accountEmail) return; // khong connect khi chua biet dinh danh tai khoan
+  if (!accountEmail) return;
   if (manualDisconnect) return;
   if (ws?.readyState === WebSocket.CONNECTING) return;
   if (ws?.readyState === WebSocket.OPEN) return;
@@ -158,14 +149,9 @@ function connectToAgent() {
     console.log('[ThinAPTM Bridge] Connected to bridge, account =', accountEmail);
     chrome.alarms.clear('reconnect');
     setState('idle');
-    // Xóa lỗi WS_ERROR/... cũ còn sót lại từ lần kết nối trước — kết nối MỚI này đã
-    // thành công, hiển thị lỗi cũ ra popup là gây hiểu lầm (đã gặp thực tế: WS_ERROR
-    // đỏ vẫn hiện dù "Đã kết nối bridge" xanh, vì metrics.lastError chưa từng bị xóa).
     metrics.lastError = null;
     chrome.storage.local.set({ metrics });
     ws.send(JSON.stringify({ type: 'extension_ready', email: accountEmail }));
-    // Gửi lại project id đã biết (nếu có) mỗi khi (re)connect — phòng trường hợp
-    // Python restart và mất hẳn state cũ, không phải chờ content.js tick tiếp mới báo lại.
     if (projectId) {
       ws.send(JSON.stringify({ type: 'project_detected', email: accountEmail, projectId }));
     }
@@ -176,6 +162,8 @@ function connectToAgent() {
       const msg = JSON.parse(data);
       if (msg.method === 'batch_rpc') {
         await handleBatchRpc(msg);
+      } else if (msg.method === 'solve_captcha') {
+        await handleSolveCaptcha(msg);
       } else if (msg.method === 'get_status') {
         sendToAgent({
           id: msg.id,
@@ -219,7 +207,7 @@ function sendToAgent(msg) {
   }
 }
 
-// ─── Giai reCAPTCHA ──────────────────────────────────────────
+// ─── Giải reCAPTCHA ──────────────────────────────────────────
 
 async function requestCaptchaFromTab(tabId, requestId, pageAction) {
   try {
@@ -248,9 +236,7 @@ async function requestCaptchaFromTab(tabId, requestId, pageAction) {
   }
 }
 
-/** Chrome tu dong "discard" tab bi cho nen de tiet kiem RAM; tab van hien
- *  trong chrome.tabs.query nhung goi xuyen-context se loi. Reload de "hoi
- *  sinh" no. */
+/** Chrome tự động "discard" tab bị chờ nền để tiết kiệm RAM. Reload để "hồi sinh". */
 async function reviveTabIfNeeded(tab) {
   if (!tab?.discarded) return tab;
   try {
@@ -271,21 +257,20 @@ function captchaFromTab(tabId, requestId, captchaAction) {
 
 async function solveCaptcha(requestId, captchaAction) {
   let tabs = await chrome.tabs.query({ url: flowUrls });
-  // Ưu tiên thử các tab ĐANG Ở TRONG 1 project (/project/<uuid>) trước — trang chủ/marketing
-  // (flow.google.com/about, /) không tải window.grecaptcha.enterprise nên luôn timeout 22s vô
-  // ích nếu thử trước; có thể có nhiều tab flow.google.com cùng lúc (tab cũ còn sót lại từ lần
-  // mở trước, hoặc do FlowKit gốc hỗ trợ nhiều tab) nên vẫn giữ fallback thử hết danh sách.
+  // Ưu tiên thử các tab ĐANG Ở TRONG 1 project (/project/<uuid>) trước
   tabs.sort((a, b) => (/\/project\//.test(b.url || '') ? 1 : 0) - (/\/project\//.test(a.url || '') ? 1 : 0));
 
   if (!tabs.length) {
+    let opened;
     try {
-      await chrome.tabs.create({ url: FLOW_TAB_URL, active: false });
+      opened = await chrome.tabs.create({ url: FLOW_TAB_URL, active: false });
       await sleep(3000);
-      tabs = await chrome.tabs.query({ url: flowUrls });
     } catch (e) {
       return { error: e.message || 'NO_FLOW_TAB' };
     }
-    if (!tabs.length) return { error: 'NO_FLOW_TAB' };
+    const target = opened?.id ? await chrome.tabs.get(opened.id).catch(() => null) : null;
+    if (!target) return { error: 'NO_FLOW_TAB' };
+    tabs = [target];
   }
 
   const errors = [];
@@ -313,38 +298,53 @@ async function solveCaptcha(requestId, captchaAction) {
     }
   }
 
+  let recoveryTab = null;
   try {
-    await chrome.tabs.create({ url: FLOW_TAB_URL, active: false });
+    recoveryTab = await chrome.tabs.create({ url: FLOW_TAB_URL, active: false });
     await sleep(3000);
-    const fresh = await chrome.tabs.query({ url: flowUrls });
-    const target = fresh.find((t) => !t.discarded) || fresh[0];
-    if (!target) return { error: 'NO_FLOW_TAB' };
+    const target = await chrome.tabs.get(recoveryTab.id);
+    if (!target || target.discarded) return { error: 'NO_FLOW_TAB' };
     return await captchaFromTab(target.id, requestId, captchaAction);
   } catch (e) {
     return { error: e?.message || errors[0] || 'NO_FLOW_TAB' };
+  } finally {
+    if (recoveryTab?.id) {
+      try { await chrome.tabs.remove(recoveryTab.id); } catch {}
+    }
   }
 }
 
-// ─── Chay RPC ngay trong tab (duong hien hanh) ─────────────
-//
-// Frontend Flow ky moi request bang cookie + token `at` theo trang, va moi
-// lenh generate mang 1 reCAPTCHA dung-1-lan. Khong the replay tu ngoai tab,
-// nen request phai do chinh trang Flow phat ra: mint captcha tuoi qua cau
-// noi grecaptcha, roi chay POST batchexecute trong MAIN world cua trang, noi
-// at / f.sid / bl dang ton tai.
+async function handleSolveCaptcha(msg) {
+  const { id, params } = msg;
+  const result = await solveCaptcha(id, params?.captchaAction || 'VIDEO_GENERATION');
+
+  metrics.requestCount++;
+  if (result?.token) {
+    metrics.successCount++;
+  } else {
+    metrics.failedCount++;
+    metrics.lastError = result?.error || 'NO_TOKEN';
+  }
+  chrome.storage.local.set({ metrics });
+
+  sendToAgent({ id, result });
+}
+
+// ─── Chạy RPC ngay trong tab ─────────────────────────────────
 
 const CAPTCHA_SLOT = '__CAPTCHA__';
-const MAX_RPC_TEXT = 32000000; // rieng listing project da vuot 17MB
+const MAX_RPC_TEXT = 32000000;
 
 async function runBatchRpc(cmd) {
   const tabs = await chrome.tabs.query({ url: flowUrls });
+  tabs.sort((a, b) => (/\/project\//.test(b.url || '') ? 1 : 0) - (/\/project\//.test(a.url || '') ? 1 : 0));
   let candidate = tabs.find((t) => !t.discarded) || tabs[0];
   if (!candidate) {
+    let opened;
     try {
-      await chrome.tabs.create({ url: FLOW_TAB_URL, active: false });
+      opened = await chrome.tabs.create({ url: FLOW_TAB_URL, active: false });
       await sleep(5000);
-      const fresh = await chrome.tabs.query({ url: flowUrls });
-      candidate = fresh.find((t) => !t.discarded) || fresh[0];
+      candidate = opened?.id ? await chrome.tabs.get(opened.id).catch(() => null) : null;
     } catch (e) {
       return { error: e?.message || 'NO_FLOW_TAB' };
     }
@@ -371,10 +371,14 @@ async function runBatchRpc(cmd) {
       const bl = wiz.cfb2h;
       if (!at) return { error: 'NO_AT_TOKEN' };
       const reqid = Math.floor(Math.random() * 900000) + 100000;
+      // Khớp WIZ metadata của Google Flow. GEM_PIX_2 từ chối tạo ảnh nếu thiếu source-path.
+      const sourcePath = location.pathname || '/';
+      const hl = (document.documentElement.lang || navigator.language || 'en').split('-')[0];
       const url =
         `/_/AiSandboxAngularFrontend/data/batchexecute?rpcids=${encodeURIComponent(rpcid)}` +
-        `&f.sid=${encodeURIComponent(sid || '')}&bl=${encodeURIComponent(bl || '')}` +
-        `&hl=en-AU&_reqid=${reqid}&rt=c`;
+        `&source-path=${encodeURIComponent(sourcePath)}` +
+        `&bl=${encodeURIComponent(bl || '')}&f.sid=${encodeURIComponent(sid || '')}` +
+        `&hl=${encodeURIComponent(hl)}&_reqid=${reqid}&rt=c`;
       const resp = await fetch(url, {
         method: 'POST',
         credentials: 'include',
@@ -412,9 +416,17 @@ async function handleBatchRpc(msg) {
   const hasCaptcha = !!captchaAction;
   if (hasCaptcha) metrics.requestCount++;
   const visible = hasCaptcha;
+  const _RPC_LABELS = {
+    ogiZ0b: 'Gen Image', eb1hJf: 'Gen Video', YhhmEf: 'Gen Video (text)',
+    nprQif: 'Gen Video (chain)', MZZa6b: 'Gen Video (refs)',
+    maseQ: 'Upload Image', SPrCad: 'Upscale Image',
+    jHPbke: 'Create Project', jwpduf: 'Poll Operation',
+    Zzl0ze: 'Project Media', as29s: 'Get Media',
+  };
+  const logType = _RPC_LABELS[rpcid] || `RPC:${rpcid}`;
   if (visible) {
     addRequestLog({
-      id, type: `RPC:${rpcid}`, time: new Date().toISOString(),
+      id, type: logType, time: new Date().toISOString(),
       status: 'processing', error: null, url: rpcid,
       payloadSummary: freq.slice(0, 200),
     });
@@ -447,7 +459,7 @@ async function handleBatchRpc(msg) {
   setState('idle');
 }
 
-// ─── Trang thai & Popup ──────────────────────────────────────
+// ─── Trạng thái & Popup ──────────────────────────────────────
 
 function setState(newState) {
   state = newState;
@@ -542,6 +554,11 @@ chrome.runtime.onMessage.addListener((msg, _, reply) => {
 
   if (msg.type === 'REQUEST_LOG') {
     reply({ log: requestLog });
+    return true;
+  }
+
+  if (msg.type === 'TRPC_MEDIA_URLS') {
+    reply({ ok: true });
     return true;
   }
 

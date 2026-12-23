@@ -649,7 +649,10 @@ SEGMENT_POOL_VI = [
 
 # 8s: index 0 (1 clip), 16s: indices 0-1 (2 clip × ~8s), 24s: indices 2-4 (3 clip × ~8s)
 DURATION_MAP = {
+    4: [0],         # 4s = 1 clip (Omni 4s)
+    6: [0],         # 6s = 1 clip (Omni 6s)
     8: [0],         # 8s = 1 clip × ~8s (Hook + Product Action)
+    10: [0],        # 10s = 1 clip (Omni 10s TVC)
     16: [0, 1],     # 16s = 2 clip × ~8s
     24: [2, 3, 4],  # 24s = 3 clip × ~8s
 }
@@ -839,6 +842,37 @@ def build_image_prompt(product_name, scene_en, lang="en", review_style=None):
     return prompt
 
 
+def clean_product_title(name):
+    r"""Làm sạch tên sản phẩm trước khi đưa vào prompt (chuẩn FlowKit & ThinAPTM):
+    1. Gỡ bỏ thẻ ngoặc quảng cáo: 【 】 [ ] ( ) | - * ~ # $ % ^ & _ = { } \ < > / ? : ; "
+    2. Gỡ bỏ toàn bộ từ nhạy cảm / nhãn hiệu / y tế dính bộ lọc Google Veo 3 Policy Filter.
+    3. Trả về tối đa 6 từ chữ sạch mượt mà (nếu trống -> 'featured item').
+    """
+    if not name:
+        return "featured item"
+    import re
+    s = str(name)
+    s = re.sub(r"[\【\[\(].*?[\】\]\)]", " ", s)
+    s = re.sub(r"[^\w\s]", " ", s)
+
+    policy_risk_words = [
+        "100%", "chính hãng", "chinh hang", "đặc trị", "dac tri", "chữa khỏi", "chua khoi",
+        "dứt điểm", "dut diem", "phục hồi", "phuc hoi", "thần tốc", "than toc", "cam kết",
+        "cam ket", "bao hành", "bao hanh", "replica", "fake", "super fake",
+        "bra", "underwear", "panties", "bikini", "crop top", "lace", "breast", "nude",
+        "sexy", "erotic", "lingerie", "magsafe", "iphone", "apple", "nike", "adidas",
+        "bluetooth", "scratch", "remover", "jump starter", "compressor", "gold", "silver",
+        "medicine", "cure", "medical", "treatment", "pill", "cream", "whitening", "slim",
+        "slimming", "weight loss", "gun", "knife", "blade", "bomb", "chemical", "poison"
+    ]
+    for w in policy_risk_words:
+        s = re.sub(r"\b" + re.escape(w) + r"\b", "", s, flags=re.IGNORECASE)
+
+    words = [w.strip() for w in s.split() if len(w.strip()) > 1]
+    clean_str = " ".join(words[:6]).strip()
+    return clean_str if clean_str else "featured item"
+
+
 def build_tvc_prompt(product_name, lang="en", review_style="Random"):
     """Tạo 1 prompt TVC 8s chuẩn cho video quảng cáo / review sản phẩm.
     Hỗ trợ đầy đủ phong cách:
@@ -858,7 +892,7 @@ def build_tvc_prompt(product_name, lang="en", review_style="Random"):
         "ph": {"nationality": "Filipino", "language": "Filipino"},
     }
     _tvc = _tvc_lang_map.get(lang, _tvc_lang_map["en"])
-    short_name = (product_name or "").strip()[:80].strip()
+    short_name = clean_product_title(product_name)
 
     style_raw = str(review_style or "").strip()
     if not style_raw or "random" in style_raw.lower() or "🎲" in style_raw:
@@ -1357,37 +1391,6 @@ SEGMENT_POOL_FALLBACK_VI = [
         "- [{lang_instruction} tự nhiên. Người mẫu nói chính xác câu thoại: \"{dialogue}\"]\n\n"
     ),
 ]
-
-
-def clean_product_title(name):
-    r"""Làm sạch tên sản phẩm trước khi đưa vào prompt:
-    1. Gỡ bỏ thẻ ngoặc quảng cáo: 【 】 [ ] ( ) | - * ~ # $ % ^ & _ = { } \ < > / ? : ; "
-    2. Gỡ bỏ toàn bộ từ nhạy cảm / nhãn hiệu / y tế dính bộ lọc Google Veo 3 Policy Filter.
-    3. Trả về tối đa 4 từ chữ sạch mượt mà (nếu trống -> 'featured item').
-    """
-    if not name:
-        return "featured item"
-    import re
-    s = str(name).lower()
-    s = re.sub(r"[\【\[\(].*?[\】\]\)]", " ", s)
-    s = re.sub(r"[^\w\s]", " ", s)
-    
-    policy_risk_words = [
-        "100%", "chính hãng", "chinh hang", "đặc trị", "dac tri", "chữa khỏi", "chua khoi",
-        "dứt điểm", "dut diem", "phục hồi", "phuc hoi", "thần tốc", "than toc", "cam kết",
-        "cam ket", "bao hành", "bao hanh", "replica", "fake", "super fake",
-        "bra", "underwear", "panties", "bikini", "crop top", "lace", "breast", "nude",
-        "sexy", "erotic", "lingerie", "magsafe", "iphone", "apple", "nike", "adidas",
-        "bluetooth", "scratch", "remover", "jump starter", "compressor", "gold", "silver",
-        "medicine", "cure", "medical", "treatment", "pill", "cream", "whitening", "slim",
-        "slimming", "weight loss", "gun", "knife", "blade", "bomb", "chemical", "poison"
-    ]
-    for w in policy_risk_words:
-        s = re.sub(r"\b" + re.escape(w) + r"\b", "", s, flags=re.IGNORECASE)
-    
-    words = [w.strip() for w in s.split() if len(w.strip()) > 1]
-    clean_str = " ".join(words[:4]).strip()
-    return clean_str if clean_str else "featured item"
 
 
 def build_video_prompts_fallback(product_name, scene_en, duration_sec=16, lang="en", review_style="Random", content_style="Review kho hàng"):

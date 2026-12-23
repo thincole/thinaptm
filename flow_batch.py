@@ -1,25 +1,26 @@
-"""Flow's batchexecute API — transport chuẩn bị thay REST cho chế độ Extension.
+"""Flow's batchexecute API — the transport Flow moved to in September 2026.
 
-Google di chuyển Flow sang flow.google.com (9/2026) và ngừng phát Bearer ya29
-mà toàn bộ engine.py (REST) đang phụ thuộc. Frontend mới ký mọi request bằng
-cookie phiên + token CSRF theo từng trang (`at`), qua đúng 1 endpoint
-batchexecute. Không thể replay request này từ ngoài trình duyệt — lệnh tạo
-media còn kèm reCAPTCHA dùng 1 lần, gửi lại là dính PUBLIC_ERROR_UNUSUAL_ACTIVITY.
+The old world was a REST call to ``aisandbox-pa.googleapis.com`` carrying a
+``Bearer ya29.…`` the extension sniffed off the page. That token no longer
+exists: the rewritten frontend on ``flow.google.com`` signs every call with the
+session cookie plus a per-page ``at`` token, against a single batchexecute
+endpoint. Nothing can be replayed from outside the browser — a generate call
+also carries a **single-use** reCAPTCHA token, and a replayed one comes back
+``PUBLIC_ERROR_UNUSUAL_ACTIVITY``.
 
-Vì vậy module này KHÔNG đụng mạng: chỉ build request envelope và đọc response.
-Việc gửi request thật là của Chrome Extension (flow_bridge.py cầu nối,
-extension/background.js chạy payload ngay trong tab Flow đã đăng nhập).
+So this module never touches the network. It builds request envelopes and reads
+responses; issuing the request is the job of the Chrome extension, which runs
+the payload inside the Flow tab (see ``FlowClient.batch_rpc``).
 
-Định dạng batchexecute của Google:
+The wire format is Google's usual batchexecute:
 
-    f.req = [[[rpcid, "<inner payload dạng chuỗi JSON>", null, "generic"]]]
+    f.req = [[[rpcid, "<inner payload as a JSON string>", null, "generic"]]]
 
-response có tiền tố chống-hijack ``)]}'`` rồi tới các chunk có độ dài đứng
-trước, mỗi chunk chứa envelope ``["wrb.fr", rpcid, "<payload dạng chuỗi JSON>", …]``.
+and the response is a ``)]}'`` sentinel followed by length-prefixed chunks of
+``["wrb.fr", rpcid, "<payload as a JSON string>", …]`` envelopes.
 
-Port gần như nguyên vẹn từ E:\\0 -Flowkit\\agent\\services\\flow_batch.py (dự án
-độc lập, đã dùng ổn định để tạo video trực tiếp trên flow.google.com) — module
-này không có phụ thuộc riêng của FlowKit nên port thẳng, chỉ đổi phần mô tả.
+Ported from postforge/bridges/flowgen/flow_batch.py — see its MIGRATION.md for
+the traps behind each of the comments below.
 """
 from __future__ import annotations
 
@@ -35,54 +36,88 @@ MEDIA_HOST = "flow-content.google"
 
 RPC_GEN_IMAGE = "ogiZ0b"
 RPC_GEN_VIDEO = "eb1hJf"
+RPC_GEN_VIDEO_TEXT = "YhhmEf"
+RPC_GEN_VIDEO_FIRST_LAST = "nprQif"
+RPC_GEN_VIDEO_REFERENCES = "MZZa6b"
 RPC_OPERATION = "jwpduf"
+RPC_CREATE_PROJECT = "jHPbke"
 RPC_PROJECT_MEDIA = "Zzl0ze"
 RPC_MEDIA = "as29s"
 RPC_UPLOAD_IMAGE = "maseQ"
+RPC_UPSCALE_IMAGE = "SPrCad"
 
 CAPTCHA_IMAGE = "IMAGE_GENERATION"
 CAPTCHA_VIDEO = "VIDEO_GENERATION"
 
-#: Extension sẽ thay thế marker này bằng 1 token reCAPTCHA mint tươi — phải là
-#: placeholder vì token chỉ được mint ngay trong trang, ngay trước lúc gửi.
+#: The extension substitutes a freshly minted reCAPTCHA token for this marker.
+#: It has to be a placeholder rather than a real token because the mint has to
+#: happen in the page, moments before the request leaves.
 CAPTCHA_SLOT = "__CAPTCHA__"
 
-#: Tên wire mà đường batchexecute chấp nhận — cái khác bị Flow từ chối thẳng.
-#: GEM_PIX_2 = Nano Banana Pro, NARWHAL = Banana 2.
-IMAGE_MODELS = {"GEM_PIX_2", "NARWHAL"}
+#: Current image model wire ids observed in the Flow frontend. Unknown future
+#: ids are accepted by ``resolve_image_model`` instead of being silently
+#: replaced by the default, so callers can opt into a newly exposed model
+#: before Flow Kit itself ships another release.
+IMAGE_MODELS = {"GEM_PIX_2", "NARWHAL", "HARBOR_SEAL"}
 IMAGE_MODEL = "GEM_PIX_2"
 
-#: Alias đặt tên kiểu cũ -> tên wire mới.
-IMAGE_MODEL_BY_NICKNAME = {"NANO_BANANA_PRO": "GEM_PIX_2", "NANO_BANANA_2": "NARWHAL"}
+#: Friendly aliases. Exact Flow wire ids work too.
+IMAGE_MODEL_BY_NICKNAME = {
+    "NANO_BANANA_PRO": "GEM_PIX_2",
+    "NANO_BANANA_2": "NARWHAL",
+    "NANO_BANANA_2_LITE": "HARBOR_SEAL",
+    "NANO_BANANA_LITE": "HARBOR_SEAL",
+}
+IMAGE_MODEL_ID_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,95}$")
 
-#: Tỉ lệ ảnh — đo bằng cách tạo từng loại rồi đọc header JPEG thật.
-#: 1 = vuông (không phải "số lượng" như nhìn tưởng ban đầu).
+#: Image aspect ratios, measured by generating one of each and reading the
+#: JPEG header. This slot was mistaken for a variant count at first — 1 means
+#: square, which is why a `count=1` request looked like it was working.
 ASPECT_SQUARE = 1           # 1024x1024
 ASPECT_PORTRAIT = 2         # 768x1376  (9:16)
 ASPECT_LANDSCAPE = 3        # 1376x768  (16:9)
 ASPECT_PORTRAIT_4_3 = 4     # 896x1200  (3:4)
 ASPECT_LANDSCAPE_4_3 = 5    # 1200x896  (4:3)
 
-#: Tên gọi kiểu REST cũ, để code gọi vẫn dùng được tên quen thuộc.
+#: The names the REST payload used, so callers can keep speaking them.
 ASPECT_BY_NAME = {
     "IMAGE_ASPECT_RATIO_SQUARE": ASPECT_SQUARE,
     "IMAGE_ASPECT_RATIO_PORTRAIT": ASPECT_PORTRAIT,
     "IMAGE_ASPECT_RATIO_LANDSCAPE": ASPECT_LANDSCAPE,
+    # Current spelling plus the old Flow Kit alias for compatibility.
+    "IMAGE_ASPECT_RATIO_PORTRAIT_THREE_FOUR": ASPECT_PORTRAIT_4_3,
     "IMAGE_ASPECT_RATIO_PORTRAIT_FOUR_THREE": ASPECT_PORTRAIT_4_3,
     "IMAGE_ASPECT_RATIO_LANDSCAPE_FOUR_THREE": ASPECT_LANDSCAPE_4_3,
+    # Friendly API aliases.
+    "1:1": ASPECT_SQUARE,
+    "9:16": ASPECT_PORTRAIT,
+    "16:9": ASPECT_LANDSCAPE,
+    "3:4": ASPECT_PORTRAIT_4_3,
+    "4:3": ASPECT_LANDSCAPE_4_3,
 }
 
-#: Model video đường batch chấp nhận. Bảng REST cũ khóa theo [tier][chất
-#: lượng][tỉ lệ] và có hậu tố _portrait/_fl/_relaxed; giờ tỉ lệ và nối cảnh là
-#: field riêng, tên có hậu tố bị từ chối — chỉ còn ý định tier/chất lượng.
+#: Video models this path accepts. The REST-era map was keyed by
+#: [tier][quality][aspect] and carried `…_portrait` / `…_fl` / `…_relaxed`
+#: variants; those are gone — aspect is its own slot now, and the suffixed
+#: names are rejected.
 VIDEO_MODEL = "veo_3_1_i2v_lite_low_priority"
 VIDEO_MODELS = {
     "veo_3_1_i2v_lite_low_priority",
     "veo_3_1_i2v_lite",
     "veo_3_1_i2v_s_fast_ultra",
+    "abra_i2v_4s",
+    "abra_i2v_6s",
+    "abra_i2v_8s",
+    "abra_i2v_10s",
+    "abra_r2v_4s",
+    "abra_r2v_6s",
+    "abra_r2v_8s",
+    "abra_r2v_10s",
 }
 
-#: Tỉ lệ video KHÔNG dùng chung mã với ảnh: ở đây 1 = dọc (ảnh thì 1 = vuông).
+#: Video aspect, and note it does NOT share the image encoding: here 1 is
+#: portrait, where for an image 1 is square. Measured by rendering one of each
+#: from the same portrait still — 720x1280 against 1280x720.
 VIDEO_ASPECT_PORTRAIT = 1
 VIDEO_ASPECT_LANDSCAPE = 2
 
@@ -91,28 +126,33 @@ VIDEO_ASPECT_BY_NAME = {
     "VIDEO_ASPECT_RATIO_LANDSCAPE": VIDEO_ASPECT_LANDSCAPE,
 }
 
-#: "CAE" là trạng thái kết thúc của operation. Khác đi nghĩa là còn đang chạy.
+#: `CAE` is the operation's terminal state. Anything else means still working.
 STATUS_DONE = "CAE"
 
-#: Mã kết quả trong khối status của operation. Mã 4 kèm thông báo kiểu
-#: "Media not found." — nhưng KHÔNG phải phán quyết cuối: job báo mã này vẫn
-#: có thể hoàn thành bình thường, chỉ nên dùng để log khi timeout, không phải
-#: lý do dừng chờ.
+#: Outcome codes seen in the operation's status block. Code 4 carries a
+#: message like "Media not found." — but it is NOT a verdict: jobs that report
+#: it still finish, and the finished media shows up in the project listing
+#: seconds later. Treat it as something to quote on a timeout, never as a
+#: reason to stop waiting.
 OUTCOME_OK = 3
 OUTCOME_COMPLAINT = 4
 
-#: Surface id web client luôn đóng dấu — hằng số trong mọi lần bắt được.
+#: Surface id the web client stamps on every call. Constant in every capture.
 SURFACE_ID = 22
 
-#: Khung crop trên ảnh tham chiếu, y hệt UI khi không ai chỉnh tay.
-FULL_FRAME_CROP = [None, 0.0038759689922481244, 1, 0.9961240310077519]
+#: Crop box on the reference image, verbatim from the current Flow UI when
+#: nothing was reframed by hand (live-captured 2026-09-23).
+FULL_FRAME_CROP = [None, None, 1, 1]
 
-#: Ảnh tham chiếu, đúng thứ tự UI gửi: media id ở ĐẦU, cờ loại ở vị trí thứ 5.
+#: Image inputs put the media id first and the input type four slots later.
+#: Type 1 is a reference; type 2 is the image being edited (BASE_IMAGE).
 REF_TYPE_IMAGE = 1
+BASE_TYPE_IMAGE = 2
+IMAGE_UPSCALE_RESOLUTIONS = {"2K": 1, "4K": 2}
 
 
 class RpcError(RuntimeError):
-    """Envelope batchexecute trả về có ô lỗi thay vì dữ liệu."""
+    """A batchexecute envelope came back with an error slot instead of data."""
 
     def __init__(self, rpcid: str, detail: Any):
         super().__init__(f"{rpcid} failed: {detail!r}")
@@ -121,7 +161,7 @@ class RpcError(RuntimeError):
 
 
 class FlowBatchError(RuntimeError):
-    """Gọi thành công nhưng payload không chứa thứ cần tìm."""
+    """The call succeeded but the payload did not hold what we came for."""
 
 
 @dataclass(frozen=True)
@@ -154,7 +194,7 @@ class Operation:
 
     @property
     def complained(self) -> bool:
-        """Poll báo phàn nàn — quan sát cho thấy vẫn có thể sống sót, cứ kiểm tra listing."""
+        """The poll grumbled. Observed to be survivable — check the listing."""
         return self.error is not None
 
 
@@ -168,19 +208,34 @@ class MediaUrls:
 # ── model / aspect resolvers ─────────────────────────────────────────────────
 
 def resolve_image_model(key: Optional[str]) -> str:
-    """Nhận nickname hoặc tên wire, trả tên wire; cái lạ thì ép về mặc định."""
+    """Nickname or wire id in, wire id out.
+
+    Flow can add image models independently of Flow Kit releases. A
+    syntactically valid, previously unseen wire id therefore passes through
+    unchanged instead of being silently replaced by the default model.
+    """
     if isinstance(key, str):
-        if key in IMAGE_MODEL_BY_NICKNAME:
-            return IMAGE_MODEL_BY_NICKNAME[key]
-        if key in IMAGE_MODELS:
-            return key
+        normalized = key.strip().upper().replace("-", "_")
+        if normalized in IMAGE_MODEL_BY_NICKNAME:
+            return IMAGE_MODEL_BY_NICKNAME[normalized]
+        if IMAGE_MODEL_ID_RE.fullmatch(normalized):
+            return normalized
     return IMAGE_MODEL
 
 
 def resolve_video_model(key: Optional[str]) -> str:
-    """Map model key kiểu REST cũ sang tên đường batch chấp nhận."""
+    """Map a REST-era model key onto one the batch path accepts.
+
+    The old keys encoded tier, quality, aspect and chaining in the name
+    (``veo_3_1_i2v_s_fast_ultra_relaxed``, ``…_portrait``, ``…_fl``). Aspect
+    and chaining are their own slots now and the suffixed names are rejected,
+    so the tier/quality intent is all that survives: anything that asked for
+    "ultra" gets the ultra model, anything else lands on the lite default.
+    """
     if isinstance(key, str):
         if key in VIDEO_MODELS:
+            return key
+        if key.startswith("abra_") or key.startswith("omni_"):
             return key
         if "ultra" in key:
             return "veo_3_1_i2v_s_fast_ultra"
@@ -192,8 +247,10 @@ def resolve_video_model(key: Optional[str]) -> str:
 
 
 def resolve_aspect(aspect: Any) -> int:
-    """Nhận cả giá trị wire lẫn tên kiểu REST cũ."""
+    """Take a current/legacy wire name, friendly ratio, or integer 1-5."""
     if isinstance(aspect, int):
+        if aspect not in (1, 2, 3, 4, 5):
+            raise ValueError(f"image aspect must be 1-5, got {aspect}")
         return aspect
     try:
         return ASPECT_BY_NAME[aspect]
@@ -206,6 +263,7 @@ def resolve_aspect(aspect: Any) -> int:
 def resolve_video_aspect(aspect: Any) -> int:
     if isinstance(aspect, int):
         if aspect not in (VIDEO_ASPECT_PORTRAIT, VIDEO_ASPECT_LANDSCAPE):
+            # 3 is a perfectly good IMAGE aspect and a meaningless video one
             raise ValueError(f"video aspect must be 1 or 2, got {aspect}")
         return aspect
     try:
@@ -220,7 +278,7 @@ def resolve_video_aspect(aspect: Any) -> int:
 # ── envelope codec ───────────────────────────────────────────────────────────
 
 def build_envelope(rpcid: str, inner: Any) -> str:
-    """Bọc payload bên trong thành chuỗi f.req mà batchexecute cần."""
+    """Wrap an inner payload as the ``f.req`` string batchexecute expects."""
     return json.dumps(
         [[[rpcid, json.dumps(inner, separators=(",", ":"), ensure_ascii=False), None, "generic"]]],
         separators=(",", ":"),
@@ -229,10 +287,11 @@ def build_envelope(rpcid: str, inner: Any) -> str:
 
 
 def parse_envelope(text: str) -> list[RpcResult]:
-    """Bóc tiền tố `)]}'` và các chunk có độ dài đứng trước.
+    """Unwrap the `)]}'` sentinel and the length-prefixed chunks.
 
-    Độ dài chunk đếm ký tự, nhưng payload có thể lệch tiền tố 1-2 byte khi có
-    ký tự escape, nên JSON được decode bằng cách quét thay vì tin tiền tố.
+    The chunk lengths count characters, but a payload can disagree with them by
+    a byte or two once escapes are involved, so the JSON is decoded by scanning
+    rather than by trusting the prefix.
     """
     if not text:
         return []
@@ -247,8 +306,8 @@ def parse_envelope(text: str) -> list[RpcResult]:
         try:
             chunk, consumed = decoder.raw_decode(body[start:])
         except json.JSONDecodeError:
-            # bước qua dấu `[` này và quét tiếp — 1 ranh giới chunk rơi giữa
-            # token không nên làm mất các envelope phía sau nó
+            # step past this `[` and keep scanning — a chunk boundary landing
+            # mid-token should not cost us the envelopes that follow it
             index = start + 1
             continue
         index = start + consumed
@@ -258,7 +317,7 @@ def parse_envelope(text: str) -> list[RpcResult]:
             rpcid = entry[1] if len(entry) > 1 else "?"
             payload = entry[2] if len(entry) > 2 else None
             if payload is None:
-                # ô 5 là ô lỗi; là mã kiểu `[5]`, không phải văn bản
+                # index 5 is the error slot; it is `[5]`-style codes, not text
                 results.append(RpcResult(rpcid, None, entry[5] if len(entry) > 5 else True))
                 continue
             results.append(
@@ -268,7 +327,7 @@ def parse_envelope(text: str) -> list[RpcResult]:
 
 
 def first_payload(text: str, rpcid: str) -> Any:
-    """Payload của envelope khớp đầu tiên, hoặc raise đúng lỗi đã xảy ra."""
+    """The payload of the first matching envelope, or raise what went wrong."""
     results = parse_envelope(text)
     for result in results:
         if result.rpcid != rpcid:
@@ -287,45 +346,76 @@ def first_payload(text: str, rpcid: str) -> Any:
     raise FlowBatchError(msg)
 
 
+
 # ── request builders ─────────────────────────────────────────────────────────
 
 def _client_uuid() -> str:
-    """UUID phía client. UI gửi dạng chữ hoa — khớp theo đúng kiểu đó."""
+    """Client-side request ids. The UI sends them upper-case; match it."""
     return str(uuid.uuid4()).upper()
 
 
 def _context(project_id: str) -> list:
-    """Envelope surface/project/captcha mà mọi lệnh generate đều lặp lại."""
+    """The surface/project/captcha envelope every generate call repeats."""
     return [None, SURFACE_ID, None, None, None, project_id, None, None, None, None,
             [CAPTCHA_SLOT, 1]]
 
 
+def _image_input(media_id: str, input_type: int) -> list:
+    return [media_id, None, None, None, input_type]
+
+
 def _reference(media_id: str) -> list:
-    return [media_id, None, None, None, REF_TYPE_IMAGE]
+    return _image_input(media_id, REF_TYPE_IMAGE)
+
+
+def _base_image(media_id: str) -> list:
+    return _image_input(media_id, BASE_TYPE_IMAGE)
 
 
 def image_request(prompt: str, project_id: str, count: int = 1,
                   aspect: Any = ASPECT_SQUARE, seed: Optional[int] = None,
                   prompts: Optional[list[str]] = None,
                   model: str = IMAGE_MODEL,
-                  ref_media_ids: Optional[list[str]] = None) -> str:
-    """1 request item / biến thể, đúng như payload REST cũ từng làm.
+                  ref_media_ids: Optional[list[str]] = None,
+                  base_media_id: Optional[str] = None) -> str:
+    """One request item per variant, exactly as the REST payload did it.
 
-    Không có field "số lượng": Flow trả 1 ảnh mỗi item trong list, nên `count`
-    nhân bản item với seed mới. `ref_media_ids` gán điều kiện theo ảnh đã có
-    sẵn trong project — đây là thứ giữ 1 nhân vật giống nhau qua các cảnh.
+    There is no "how many" field: Flow returns one image per item in the list,
+    so `count` replicates the item under fresh seeds. `ref_media_ids` conditions
+    the result on images already in the project — this is what keeps a character
+    the same person from beat to beat.
     """
+    if not isinstance(count, int) or isinstance(count, bool) or not 1 <= count <= 4:
+        raise ValueError("image count must be an integer from 1 to 4")
     ratio = resolve_aspect(aspect)
+    resolved_model = resolve_image_model(model)
     base = seed if seed is not None else random.randint(1, 10**9)
     items = []
-    for index in range(max(1, count)):
+    for index in range(count):
         text = prompts[index] if prompts and index < len(prompts) else prompt
-        refs = [_reference(mid) for mid in (ref_media_ids or [])] or None
-        items.append([None, None, refs, base + index * 9973, ratio, model, None,
-                      _context(project_id), [[[text]]], None, None, None,
-                      _client_uuid(), _client_uuid()])
+        image_inputs = []
+        if base_media_id:
+            image_inputs.append(_base_image(base_media_id))
+        image_inputs.extend(
+            _reference(mid) for mid in (ref_media_ids or []) if mid != base_media_id
+        )
+        items.append([None, None, image_inputs or None, base + index * 9973, ratio,
+                      resolved_model, None, _context(project_id), [[[text]]],
+                      None, None, None, _client_uuid(), _client_uuid()])
     return build_envelope(RPC_GEN_IMAGE, [None, items, 1, _context(project_id),
                                           [_client_uuid()]])
+
+
+def image_upscale_request(media_id: str, resolution: str = "2K") -> str:
+    """Build the current FlowService.UpsampleImage request (RPC SPrCad)."""
+    key = str(resolution).strip().upper()
+    if key.startswith("UPSAMPLE_IMAGE_RESOLUTION_"):
+        key = key.removeprefix("UPSAMPLE_IMAGE_RESOLUTION_")
+    try:
+        code = IMAGE_UPSCALE_RESOLUTIONS[key]
+    except KeyError:
+        raise ValueError("image upscale resolution must be 2K or 4K") from None
+    return build_envelope(RPC_UPSCALE_IMAGE, [media_id, code, _context(None)])
 
 
 def video_request(prompt: str, project_id: str, source_media_id: str,
@@ -343,18 +433,165 @@ def video_request(prompt: str, project_id: str, source_media_id: str,
     return build_envelope(RPC_GEN_VIDEO, inner)
 
 
+def omni_first_frame_request(prompt: str, project_id: str, source_media_id: str,
+                             *, duration_s: int = 8, resolution: str = "720p",
+                             aspect: Any = VIDEO_ASPECT_LANDSCAPE,
+                             crop: Optional[list] = None) -> str:
+    """Build current Omni first-frame I2V (RPC ``eb1hJf``).
+
+    Live-captured from Flow on 2026-09-14. 720p uses ``abra_i2v_<N>s``;
+    360p appends ``_360p`` and carries the UI's low-resolution option slot.
+    """
+    if duration_s not in (4, 6, 8, 10):
+        raise ValueError("Omni duration must be 4, 6, 8 or 10 seconds")
+    res = str(resolution).strip().lower()
+    if res not in {"360p", "720p"}:
+        raise ValueError("Omni resolution must be 360p or 720p")
+    model = f"abra_i2v_{duration_s}s" + ("_360p" if res == "360p" else "")
+    request = [
+        [None, None, [[[prompt]]]],
+        model,
+        resolve_video_aspect(aspect),
+        None,
+        [None, source_media_id, None, None, None,
+         FULL_FRAME_CROP if crop is None else crop],
+        [None, None, None, None, _client_uuid(), _client_uuid()],
+    ]
+    if res == "360p":
+        request.extend([None, None, None, [4]])
+    return build_envelope(RPC_GEN_VIDEO, [
+        [request],
+        _context(project_id),
+        [_client_uuid(), 2],
+    ])
+
+
+def omni_first_last_request(prompt: str, project_id: str,
+                            start_media_id: str, end_media_id: str,
+                            *, duration_s: int = 8, resolution: str = "720p",
+                            aspect: Any = VIDEO_ASPECT_LANDSCAPE,
+                            start_crop: Optional[list] = None,
+                            end_crop: Optional[list] = None) -> str:
+    """Build Omni First+Last frames submit (RPC ``nprQif``)."""
+    if duration_s not in (4, 6, 8, 10):
+        raise ValueError("Omni duration must be 4, 6, 8 or 10 seconds")
+    res = str(resolution).strip().lower()
+    if res not in {"360p", "720p"}:
+        raise ValueError("Omni resolution must be 360p or 720p")
+    model = f"omni_flash_i2v_{duration_s}s_first_last" + ("_360p" if res == "360p" else "")
+    request = [
+        [None, None, [[[prompt]]]],
+        model,
+        resolve_video_aspect(aspect),
+        None,
+        [None, start_media_id, None, None, None,
+         FULL_FRAME_CROP if start_crop is None else start_crop],
+        [None, end_media_id, None, None, None,
+         FULL_FRAME_CROP if end_crop is None else end_crop],
+        [None, None, None, None, _client_uuid(), _client_uuid()],
+    ]
+    return build_envelope(RPC_GEN_VIDEO_FIRST_LAST, [
+        [request],
+        _context(project_id),
+        [_client_uuid(), 2],
+    ])
+
+
+def omni_reference_video_request(prompt: str, project_id: str,
+                                 reference_media_ids: list[str],
+                                 *, duration_s: int = 8, resolution: str = "720p",
+                                 aspect: Any = VIDEO_ASPECT_LANDSCAPE) -> str:
+    """Build Omni Ingredients/reference-to-video submit (RPC ``MZZa6b``)."""
+    refs = [str(mid) for mid in reference_media_ids if str(mid)]
+    if not refs:
+        raise ValueError("Omni reference-to-video requires at least one reference image")
+    if duration_s not in (4, 6, 8, 10):
+        raise ValueError("Omni duration must be 4, 6, 8 or 10 seconds")
+    res = str(resolution).strip().lower()
+    if res not in {"360p", "720p"}:
+        raise ValueError("Omni resolution must be 360p or 720p")
+    model = f"abra_r2v_{duration_s}s" + ("_360p" if res == "360p" else "")
+    request = [
+        [None, None, [[[prompt]]]],
+        [[None, mid] for mid in refs],
+        model,
+        resolve_video_aspect(aspect),
+        None,
+        [None, None, None, None, _client_uuid(), _client_uuid()],
+    ]
+    if res == "360p":
+        request.extend([None, None, None, None, None, [4]])
+    return build_envelope(RPC_GEN_VIDEO_REFERENCES, [
+        [request],
+        _context(project_id),
+        [_client_uuid(), 2],
+    ])
+
+
+def text_video_request(prompt: str, project_id: str,
+                       aspect: Any = VIDEO_ASPECT_LANDSCAPE,
+                       model: str = "abra_t2v_4s",
+                       resolution: str | None = None) -> str:
+    """Build the current text-to-video submit (YhhmEf).
+
+    Flow encodes 360p in both the model key (``*_360p``) and the low-resolution
+    option slot. Current UI also uses client descriptor type 2 for video submits.
+    """
+    resolved_model = str(model)
+    res = (
+        "360p" if resolution is None and resolved_model.endswith("_360p")
+        else "720p" if resolution is None
+        else str(resolution).strip().lower()
+    )
+    if res not in {"360p", "720p"}:
+        raise ValueError("Omni resolution must be 360p or 720p")
+    if res == "360p" and not resolved_model.endswith("_360p"):
+        resolved_model += "_360p"
+    if res == "720p" and resolved_model.endswith("_360p"):
+        resolved_model = resolved_model.removesuffix("_360p")
+    request = [
+        [None, None, [[[prompt]]]],
+        resolved_model,
+        resolve_video_aspect(aspect),
+        None,
+        [None, None, None, None, _client_uuid(), _client_uuid()],
+    ]
+    if res == "360p":
+        request.extend([None, None, [4]])
+    return build_envelope(RPC_GEN_VIDEO_TEXT, [
+        [request],
+        _context(project_id),
+        [_client_uuid(), 2],
+    ])
+
+
 def upload_request(image_b64: str, project_id: str, mime_type: str = "image/jpeg",
                    file_name: str = "upload.jpg") -> str:
-    """Đưa 1 ảnh cục bộ vào project để dùng làm ảnh tham chiếu.
+    """Put a local image into the project so it can be used as a reference.
 
-    Bytes đi kèm ngay trong RPC dạng base64 thuần — không tiền tố `data:`,
-    không endpoint upload riêng — và lệnh này cũng mang captcha như 1 lệnh
-    generate.
+    The bytes ride inside the RPC as plain base64 — no data: prefix, no separate
+    upload endpoint — and the call carries a captcha like a generate does.
     """
     return build_envelope(RPC_UPLOAD_IMAGE, [
         _context(project_id), image_b64, mime_type, 1, None, None, None, None,
         file_name, None, _client_uuid(), _client_uuid(),
     ])
+
+
+def create_project_request(title: str) -> str:
+    """Create a current Flow project (captured from flow.google.com UI)."""
+    clean = " ".join(str(title or "FlowKit project").split())[:160] or "FlowKit project"
+    return build_envelope(
+        RPC_CREATE_PROJECT,
+        ["projects/*", [None, [clean]], [None, SURFACE_ID]],
+    )
+
+
+def read_created_project(payload: Any) -> tuple[str, str | None]:
+    if not isinstance(payload, list) or not payload or not isinstance(payload[0], str):
+        raise FlowBatchError("project create response did not contain a project id")
+    title = payload[1][0] if len(payload) > 1 and isinstance(payload[1], list) and payload[1] else None
+    return payload[0], title if isinstance(title, str) else None
 
 
 def operation_request(operation_id: str) -> str:
@@ -387,11 +624,11 @@ def _walk_lists(node: Any):
 
 
 def read_images(payload: Any) -> list[GeneratedImage]:
-    """URL CDN ký sẵn trả về ngay trong lệnh ảnh — 1 cái / biến thể.
+    """Signed CDN urls come back inline on the image call — one per variant.
 
-    Media id đọc ra từ path của URL thay vì từ 1 chỉ số cố định: URL mới là
-    thứ thật sự cần, ghép cặp ngay tại nguồn để response bị xáo trộn không
-    làm lệch id với ảnh.
+    The media id is read out of the url path rather than from a fixed index:
+    the url is the thing we actually need, and pairing them at the source keeps
+    a reshuffled response from mismatching ids to pictures.
     """
     images: list[GeneratedImage] = []
     seen: set[str] = set()
@@ -407,8 +644,8 @@ def read_images(payload: Any) -> list[GeneratedImage]:
 
 
 def read_uploaded_media_id(payload: Any) -> str:
-    """`[[mediaId, projectId, operationId, "CAE", …]]` — id này là thứ 1 lệnh
-    generate sau đó truyền vào làm reference."""
+    """`[[mediaId, projectId, operationId, "CAE", …]]` — the id is the handle a
+    later generate passes as a reference."""
     record = payload[0] if isinstance(payload, list) and payload else None
     media_id = record[0] if isinstance(record, list) and record else None
     if not isinstance(media_id, str) or not media_id:
@@ -416,11 +653,38 @@ def read_uploaded_media_id(payload: Any) -> str:
     return media_id
 
 
+def read_text_video_submit(payload: Any) -> dict:
+    """Read YhhmEf's submitted media/workflow record."""
+    records = payload[3] if isinstance(payload, list) and len(payload) > 3 else None
+    record = records[0] if isinstance(records, list) and records else None
+    if not isinstance(record, list) or not record:
+        raise FlowBatchError("text-video submit carried no generation record")
+    media_id = record[0] if len(record) > 0 else None
+    project_id = record[1] if len(record) > 1 else None
+    workflow_id = record[2] if len(record) > 2 else None
+    status = record[3] if len(record) > 3 else None
+    if not isinstance(media_id, str) or not media_id:
+        raise FlowBatchError("text-video submit carried no media id")
+    return {
+        "media_id": media_id,
+        "project_id": project_id if isinstance(project_id, str) else None,
+        "workflow_id": workflow_id if isinstance(workflow_id, str) else media_id,
+        "status": status if isinstance(status, str) else None,
+    }
+
+def read_upscaled_image(payload: Any) -> str:
+    """Return the base64 image body from FlowService.UpsampleImage."""
+    encoded = payload[1] if isinstance(payload, list) and len(payload) > 1 else None
+    if not isinstance(encoded, str) or len(encoded) < 100:
+        raise FlowBatchError("image upscale response carried no encoded image")
+    return encoded
+
+
 def read_operation(payload: Any) -> Operation:
     """`[null, 50, [[opId, projectId, sceneId, status, …]]]`.
 
-    Lưu ý uuid thứ 3 là **scene**, không phải media. Đọc nhầm thành media id
-    là lý do mọi lần tra `as29s` trả về NOT_FOUND.
+    Note the third uuid is the **scene**, not the media. Reading it as a media
+    id is what made every `as29s` lookup answer NOT_FOUND.
     """
     records = payload[2] if isinstance(payload, list) and len(payload) > 2 else None
     record = records[0] if isinstance(records, list) and records else None
@@ -435,12 +699,12 @@ def read_operation(payload: Any) -> Operation:
 
 
 def read_operation_error(record: list) -> Optional[str]:
-    """Lời phàn nàn gắn theo operation này, nếu có.
+    """The complaint attached to this operation, if it carries one.
 
-    Nó nằm trong ô status của khối detail dạng
-    ``[4, [null, "Media not found."], ["Media not found."]]``. Thực tế đo
-    được: 1 operation có thể báo đúng cái này mà vẫn giao ra clip 8s hoàn
-    chỉnh — nên đây chỉ là chuỗi chẩn đoán, không hơn.
+    It hides in the detail block's status slot as
+    ``[4, [null, "Media not found."], ["Media not found."]]``. Measured
+    behaviour: an operation can report exactly that and still deliver a
+    finished 8-second clip, so this is a diagnostic string and nothing more.
     """
     detail = record[5] if len(record) > 5 else None
     if not isinstance(detail, list) or len(detail) <= 8:
@@ -454,9 +718,9 @@ def read_operation_error(record: list) -> Optional[str]:
 
 
 def find_media_id(payload: Any, operation_id: str) -> Optional[str]:
-    """Tra 1 operation trong listing của project và lấy media id của nó.
+    """Look an operation up in the project listing and take its media id.
 
-    Entry có dạng
+    Entries look like
     ``[opId, null, null, [title, created, null, null, mediaId, clientUuid, done], projectId]``.
     """
     for node in _walk_lists(payload):
@@ -468,19 +732,19 @@ def find_media_id(payload: Any, operation_id: str) -> Optional[str]:
     return None
 
 
-#: Ô media trong 1 dòng listing, khớp thẳng theo dữ liệu thô: tiêu đề, 1 cặp
-#: timestamp, 2 null, rồi tới media id. Cả dạng escape lẫn không escape đều
-#: xuất hiện tùy văn bản đã qua JSON decode hay chưa.
+#: The media slot in a listing entry, matched straight off the wire: a title,
+#: a timestamp pair, two nulls, then the media id. Escaped or not, both forms
+#: appear depending on whether the text has been through a JSON decode.
 _MEDIA_SLOT = re.compile(r'null,null,\\?"([0-9a-fA-F-]{36})\\?"')
 
 
 def find_media_id_in_text(text: str, operation_id: str) -> Optional[str]:
-    """Tra cứu y hệt :func:`find_media_id`, nhưng trên listing chưa parse.
+    """Same lookup as :func:`find_media_id`, but on an unparsed listing.
 
-    Listing của project không có kích thước trang để giới hạn và lớn dần theo
-    mỗi lần tạo, nên nó sẽ vượt bất kỳ giới hạn response nào đang đặt ra — và
-    phần đuôi bị cắt cụt không decode JSON được dù entry cần tìm vẫn còn
-    nguyên trong đó. Quét trực tiếp trên text vẫn tìm ra được.
+    The project listing has no page size that shrinks it and grows with every
+    generation, so it will outrun whatever response cap is in place — and a
+    truncated tail cannot be JSON-decoded even though the entry we want is
+    sitting in it intact. Scanning the text finds it anyway.
     """
     start = text.find(operation_id)
     if start == -1:

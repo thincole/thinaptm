@@ -143,3 +143,31 @@ Quy trình kiểm chứng trước khi báo "đã sửa xong": `python -m py_com
 - Pool proxy: 23 proxy dịch vụ thương mại dùng chung nhiều khách hàng (nhiều tiền tố subdomain khác nhau — không có quy luật ISP đáng tin cậy theo tên miền, phải test riêng từng proxy bằng curl).
 - Kết luận đã kiểm chứng bằng dữ liệu thực: **tốc độ submit KHÔNG phải nguyên nhân chính gây UNUSUAL_ACTIVITY** — uy tín/lịch sử của từng IP cụ thể quan trọng hơn nhiều. Tài khoản chạy chậm (do bị phạt trước đó) vẫn bị gắn cờ y hệt tài khoản chạy nhanh trên cùng proxy tốt.
 - "Media not found" khi render (log `❌ Segment N render thất bại (Extension): failed — Media not found.`) là tín hiệu vô hại đã xác nhận qua code (`flow_batch.py:441`) — operation có thể báo lỗi này mà vẫn giao clip hoàn chỉnh, code đã tự retry đúng thiết kế.
+
+## 12. Dọn dẹp chạy 24/7 & các thay đổi 2026-09-21
+
+- `_clean_old_temp_files` (chạy mỗi 30 phút): ngoài `temp_render`/`_temp_shopee`, giờ dọn thêm file tạm app tự đẻ ra trong `%TEMP%` (`temp_voice_*.mp3`, `concat_*.txt`, `cft_*.zip`) và thư mục `cft_x_*` dở dang, quá 1h tuổi; cắt `log.txt`/`ext_diag.log` khi >50MB (giữ ~5MB cuối). Chỉ đụng đúng tên do ThinAPTM đặt.
+- Chrome cache: thêm `--disk-cache-size`/`--media-cache-size` = 50MB trong `recaptcha_farm.start_account` (cache mỗi profile đo được ~100-130MB sau vài ngày, không giới hạn thì phình dần). Không đụng cookie.
+- `_is_own_chrome_cmd()`: 2 hàm dọn Chrome rác chỉ diệt Chrome có đường dẫn trong `_profiles`/`chrome_for_testing` của CHÍNH thư mục này (trước đây quá rộng, diệt nhầm SeedVis/AutoSeedvis/Chrome cá nhân).
+- `chrome_setup.py`: tự tải Chrome for Testing 153.0.8010.52 (thư mục 433MB nằm ngoài git); gọi từ `SETUP.bat`, `recaptcha_farm.start_account`, `login._opts`; nằm trong danh sách `update.py`.
+- `engine_ext.upload_image_ext` trả `None` giờ ghi nội dung Google trả về vào `ext_diag.log` để chẩn đoán (tài khoản chỉ upload được, không tạo được video).
+- Proxy khác quốc gia: KHÔNG dùng chung pool cho tài khoản đã login IP VN (Google coi là di chuyển bất khả thi → xác minh lại). Pool chưa có khái niệm nhóm nước; `rotate()` chọn bừa → cần gắn nhãn nước nếu thêm proxy US.
+
+## 13. Nhãn nước cho proxy (2026-09-21)
+
+- Thêm `#XX` (2 chữ cái) cuối chuỗi proxy: `ip:port:user:pass#US`. Proxy KHÔNG có nhãn = `DEFAULT_PROXY_COUNTRY` (`VN`, khớp 23 proxy cũ). Nhãn số như `#0` (WARP socks5) không phải nước.
+- `proxy_country()` / `strip_proxy_tag()` (module-level, `thin_aptm.py`). `ProxyPool._to_dict` và `login._parse_proxy` bỏ nhãn trước khi tách user/pass (nếu không, `#US` lọt vào mật khẩu).
+- `rotate()`/`mark_dead()`: chỉ chọn proxy CÙNG nước với proxy đang dùng — kể cả các tầng "last resort". Hết proxy cùng nước → trả `None` (tài khoản giữ nguyên proxy, log "hết proxy dự phòng"), KHÔNG nhảy nước.
+- `assign(email, country=None)`: mặc định chỉ lấy VN. Tài khoản US phải có proxy `#US` lưu sẵn (`accounts.json["proxy"]` → `assign_specific`).
+- File `proxy_us_tot_8.txt` (gitignored): 8 proxy Mỹ tốt nhất (IP ISP, không datacenter, chưa bị DB ghi là proxy) đã gắn `#US`. Test: `test_proxy_country.py` (23 test).
+- Chi tiết kết quả kiểm 50 proxy Mỹ: 49 sống; chỉ 28 là US (16 CA, 5 GB); 19 datacenter; 33 bị ip-api ghi là proxy.
+
+## 14. Thí nghiệm số luồng upload (2026-09-21)
+
+- Công cụ đo: `python tools/analyze_log.py [phút] [--from HH:MM] [--to HH:MM]` → video / cờ / upload / throttle / nghỉ theo khung; chỉ số so sánh: cờ/100 lần upload, video/cờ.
+- **Bug số luồng cài tay bị mất** (đã sửa): `AccountState.__init__` luôn coi là AIMD, kẹp `upload_threads` về trần AIMD (2) rồi ghi ngược vào `accounts.json`; bảng pool tạo `AccountState` mới mỗi 2s khi chưa chạy → xoá số cài tay. Giờ chỉ kẹp trong RAM; `initial_upload_threads()` giữ nguyên số cài tay khi AIMD tắt.
+- **Bug nút trên dòng pool tác động lên bản `AccountState` cũ** (đã sửa): `_live_states_for()` đồng bộ sang mọi bản đang chạy.
+- **Worker/tài khoản chốt lúc bấm Bắt đầu** (`max_workers_per_acc`): trước = max(5, luồng+2) nên đổi lên 8 khi chạy vẫn chỉ 5 job đồng thời; giờ ≥12.
+- **`rate_fixed`** (KHÔNG giới hạn trên): tốc độ cố định N video/10p, không bị cắt khi gắn cờ, không tự tăng, giữ nguyên khi xoay IP. Đặt trong `accounts.json` (cần tắt app) hoặc **SỐNG** qua `rate_override.json` cạnh `thin_aptm.py`: `{"thuydung08081996@gmail.com": 60}` (gitignored; đọc lại mỗi 5s; xoá dòng/file để về điều tốc tự động; file hỏng thì giữ giá trị cũ). Trần thực tế vẫn còn giãn cách upload/submit 6-8s/tài khoản (~70-100 video/10p).
+- Trần thật của 1 tài khoản: giãn cách upload 6-8s (≤~8 upload/phút) và bộ điều tốc `rate_limit` (≤30 video/10p). Tăng luồng không tăng sản lượng nếu `rate_limit` không tăng.
+- Xoay IP cho tài khoản AIMD tắt: giữ số luồng cài tay (trước đó reset về 2).

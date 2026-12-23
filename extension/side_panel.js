@@ -6,6 +6,8 @@
 const TYPE_LABELS = {
   eb1hJf: 'TẠO VIDEO', ogiZ0b: 'TẠO ẢNH', jwpduf: 'KIỂM TRA',
   Zzl0ze: 'DANH SÁCH', as29s: 'LẤY MEDIA', maseQ: 'UPLOAD',
+  YhhmEf: 'VIDEO TỪ TEXT', nprQif: 'NỐI VIDEO', MZZa6b: 'VIDEO THAM CHIẾU',
+  SPrCad: 'UPSCALE ẢNH', jHPbke: 'TẠO DỰ ÁN',
 };
 
 function formatType(rpcid) {
